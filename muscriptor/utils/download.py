@@ -1,19 +1,80 @@
 """Weight download utility with caching in ~/.cache/muscriptor/."""
 
 import hashlib
+import logging
 import os
+import threading
 import urllib.request
 from pathlib import Path
+
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import (
     GatedRepoError,
     HfHubHTTPError,
     RepositoryNotFoundError,
 )
-from huggingface_hub.utils import EntryNotFoundError
-
+from huggingface_hub.utils import EntryNotFoundError, WeakFileLock
+from tqdm.auto import tqdm
 
 _CACHE_DIR = Path.home() / ".cache" / "muscriptor"
+_LOGGER = logging.getLogger("huggingface_hub.muscriptor")
+_DOWNLOAD_PROGRESS_ENABLED = False
+
+
+class _DiscardTqdmOutput:
+    def write(self, _value: str) -> int:
+        return 0
+
+    def flush(self) -> None:
+        return None
+
+
+class _LoggingTqdm(tqdm):
+    """Write Hugging Face download progress through its configured logger."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["file"] = _DiscardTqdmOutput()
+        super().__init__(*args, **kwargs)
+
+    def display(self, msg=None, pos=None):
+        if self.disable:
+            return
+        rendered = self.__str__() if msg is None else str(msg)
+        if rendered.strip():
+            _LOGGER.info("download progress: %s", rendered.strip())
+
+
+def configure_huggingface_download_logging() -> None:
+    """Route future Hub progress bars through the Hugging Face logger."""
+    global _DOWNLOAD_PROGRESS_ENABLED
+    _DOWNLOAD_PROGRESS_ENABLED = True
+
+
+def _download_kwargs() -> dict[str, object]:
+    return {"tqdm_class": _LoggingTqdm} if _DOWNLOAD_PROGRESS_ENABLED else {}
+
+
+def _http_reporthook(filename: str):
+    last_bucket = -1
+
+    def report(block_count: int, block_size: int, total_size: int) -> None:
+        nonlocal last_bucket
+        if total_size <= 0:
+            return
+        completed = min(block_count * block_size, total_size)
+        bucket = min(20, int(completed / total_size * 20))
+        if bucket == last_bucket:
+            return
+        last_bucket = bucket
+        _LOGGER.info(
+            "download progress: %s %s/%s bytes %.1f%%",
+            filename,
+            completed,
+            total_size,
+            completed / total_size * 100,
+        )
+
+    return report
 
 
 class ModelDownloadError(RuntimeError):
@@ -54,7 +115,12 @@ def download_if_necessary(url: str | Path) -> Path:
         org, name, hf_filename = url[len("hf://") :].split("/", 2)
         repo_id = f"{org}/{name}"
         try:
-            cached = hf_hub_download(repo_id=repo_id, filename=hf_filename)
+            _LOGGER.info("resolving hf://%s/%s", repo_id, hf_filename)
+            cached = hf_hub_download(
+                repo_id=repo_id,
+                filename=hf_filename,
+                **_download_kwargs(),
+            )
         except (GatedRepoError, RepositoryNotFoundError) as e:
             # What an unauthenticated (or not-yet-approved) client gets back
             # from a gated repo, depending on hub version and repo state.
@@ -72,18 +138,25 @@ def download_if_necessary(url: str | Path) -> Path:
         filename = url.split("/")[-1].split("?")[0]
         url_hash = hashlib.sha256(url.encode()).hexdigest()[:8]
         dest = _CACHE_DIR / f"{url_hash}_{filename}"
-        if dest.exists():
-            return dest
-        print(f"Downloading {filename} …")
-        # Download to a per-process temp file, then rename: an interrupted or
-        # concurrent download must never leave a partial file at `dest`, where
-        # it would be mistaken for a complete one forever after.
-        tmp = dest.with_name(f"{dest.name}.part{os.getpid()}")
-        try:
-            urllib.request.urlretrieve(url, tmp)
-            os.replace(tmp, dest)
-        finally:
-            tmp.unlink(missing_ok=True)
+        with WeakFileLock(str(dest) + ".lock"):
+            if dest.exists():
+                _LOGGER.info("cache hit: %s", dest)
+                return dest
+            _LOGGER.info("downloading %s", filename)
+            # The lock prevents duplicate work; a unique temporary name also
+            # keeps interrupted threads from touching each other's partials.
+            tmp = dest.with_name(
+                f"{dest.name}.part{os.getpid()}-{threading.get_ident()}"
+            )
+            try:
+                urllib.request.urlretrieve(
+                    url,
+                    tmp,
+                    reporthook=_http_reporthook(filename),
+                )
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
         return dest
 
     # Local file — nothing to download, just check it's there.
@@ -105,7 +178,13 @@ def download_companion(url: str | Path, filename: str) -> Path | None:
         return None
     org, name, _ = url[len("hf://") :].split("/", 2)
     try:
-        cached = hf_hub_download(repo_id=f"{org}/{name}", filename=filename)
+        repo_id = f"{org}/{name}"
+        _LOGGER.info("resolving hf://%s/%s", repo_id, filename)
+        cached = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            **_download_kwargs(),
+        )
     except (EntryNotFoundError, HfHubHTTPError):
         return None
     return Path(cached)
