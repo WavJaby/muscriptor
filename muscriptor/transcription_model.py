@@ -3,9 +3,9 @@
 import contextlib
 import io
 import json
+import logging
 import math
 import re
-import sys
 import time
 import warnings
 from collections.abc import Callable, Iterator
@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 import muscriptor.accelerator
+from muscriptor.diagnostics import route_iterator
 from muscriptor.events import (
     ChunkBoundary,
     NoteEndEvent,
@@ -56,14 +57,22 @@ from muscriptor.utils.midi import notes_to_midi
 
 
 @contextlib.contextmanager
-def _timed(label: str, store: list[tuple[str, float]] | None = None):
-    """Print and (optionally) record how long a block of work takes."""
+def _timed(
+    label: str,
+    store: list[tuple[str, float]] | None = None,
+    stderr_logger: logging.Logger | None = None,
+):
+    """Log and (optionally) record how long a block of work takes."""
     muscriptor.accelerator.synchronize()
     t0 = time.perf_counter()
     yield
     muscriptor.accelerator.synchronize()
     dt = time.perf_counter() - t0
-    print(f"[muscriptor] {label}: {dt:.2f}s", file=sys.stderr)
+    (stderr_logger or logging.getLogger("muscriptor.stderr")).info(
+        "[muscriptor] %s: %.2fs",
+        label,
+        dt,
+    )
     if store is not None:
         store.append((label, dt))
 
@@ -343,6 +352,8 @@ class TranscriptionModel:
         no_eos_is_ok: bool = True,
         beam_size: int = 1,
         prelude_forcing: bool = True,
+        stdout_logger: logging.Logger | None = None,
+        stderr_logger: logging.Logger | None = None,
     ) -> Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent]:
         """Transcribe audio into a stream of note events.
 
@@ -370,6 +381,10 @@ class TranscriptionModel:
         anchors (``completed`` of ``total`` chunks): one up front with
         ``completed == 0``, then one as each chunk finishes. Consumers that
         only care about notes can ignore them.
+
+        ``stdout_logger`` and ``stderr_logger`` receive per-call diagnostics
+        without replacing process-global streams, so concurrent calls remain
+        isolated.
         """
         batch_size = self._resolve_batch_size(batch_size, prelude_forcing)
 
@@ -391,10 +406,10 @@ class TranscriptionModel:
 
         if isinstance(audio, tuple):
             tensor, sample_rate = audio
-            with _timed("load audio", timings):
+            with _timed("load audio", timings, stderr_logger):
                 wav = self._load_wav(tensor, sample_rate)
         else:
-            with _timed("load audio", timings):
+            with _timed("load audio", timings, stderr_logger):
                 wav = self._load_wav(audio, None)
 
         total_samples = wav.shape[-1]
@@ -403,12 +418,14 @@ class TranscriptionModel:
         segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
         num_chunks = math.ceil(total_samples / segment_samples)
         max_gen_len = 2000
-        print(
-            f"[muscriptor] audio: {total_duration:.1f}s → {num_chunks} chunk(s) of {_SEGMENT_DURATION}s",
-            file=sys.stderr,
+        (stderr_logger or logging.getLogger("muscriptor.stderr")).info(
+            "[muscriptor] audio: %.1fs → %s chunk(s) of %ss",
+            total_duration,
+            num_chunks,
+            _SEGMENT_DURATION,
         )
 
-        with _timed("build conditions", timings):
+        with _timed("build conditions", timings, stderr_logger):
             all_conditions: list[ConditioningAttributes] = []
             seek_times: list[float] = []
             for i in range(num_chunks):
@@ -440,6 +457,8 @@ class TranscriptionModel:
                 prelude_forcing,
                 beam_size,
                 forbidden_tokens,
+                stdout_logger=stdout_logger,
+                stderr_logger=stderr_logger,
             ),
             self._tokenizer._vocab,
             self._instrument_for_program,
@@ -447,14 +466,15 @@ class TranscriptionModel:
         )
 
         muscriptor.accelerator.synchronize()
-        print(
-            f"[muscriptor] generate total: {time.perf_counter() - t_gen:.2f}s",
-            file=sys.stderr,
+        target_logger = stderr_logger or logging.getLogger("muscriptor.stderr")
+        target_logger.info(
+            "[muscriptor] generate total: %.2fs",
+            time.perf_counter() - t_gen,
         )
-        print(
-            f"[muscriptor] transcribe total: {time.perf_counter() - t_total:.2f}s "
-            f"({total_duration:.1f}s audio)",
-            file=sys.stderr,
+        target_logger.info(
+            "[muscriptor] transcribe total: %.2fs (%.1fs audio)",
+            time.perf_counter() - t_total,
+            total_duration,
         )
 
     def _resolve_batch_size(self, batch_size: int | None, prelude_forcing: bool) -> int:
@@ -491,6 +511,8 @@ class TranscriptionModel:
         prelude_forcing: bool = True,
         beam_size: int = 1,
         forbidden_tokens: torch.Tensor | None = None,
+        stdout_logger: logging.Logger | None = None,
+        stderr_logger: logging.Logger | None = None,
     ) -> Iterator[int | ChunkBoundary | ProgressEvent]:
         """Generate tokens and yield them per chunk, as soon as they are ready.
 
@@ -552,18 +574,21 @@ class TranscriptionModel:
                     )
             yield bnd
 
-            for step in self._model.generate(
-                prompt=prompt,
-                conditions=batch_conditions,
-                max_gen_len=max_gen_len,
-                use_sampling=use_sampling,
-                temp=temperature,
-                top_k=0,
-                top_p=0.0,
-                cfg_coef=cfg_coef,
-                early_stop_on_token=eos_id,
-                beam_size=beam_size,
-                forbidden_tokens=forbidden_tokens,
+            for step in route_iterator(
+                self._model.generate(
+                    prompt=prompt,
+                    conditions=batch_conditions,
+                    max_gen_len=max_gen_len,
+                    use_sampling=use_sampling,
+                    temp=temperature,
+                    top_k=0,
+                    top_p=0.0,
+                    cfg_coef=cfg_coef,
+                    early_stop_on_token=eos_id,
+                    beam_size=beam_size,
+                    forbidden_tokens=forbidden_tokens,
+                ),
+                stdout_logger,
             ):
                 row = step.tolist()  # one token per chunk: [n]
                 for j in range(n):
@@ -596,7 +621,10 @@ class TranscriptionModel:
                         f"did not emit EOS within {max_gen_len} tokens"
                     )
                     if no_eos_is_ok:
-                        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                        if stderr_logger is None:
+                            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                        else:
+                            stderr_logger.warning(msg)
                     else:
                         raise RuntimeError(
                             msg + " (this is only raised under --strict-eos)"
@@ -625,9 +653,15 @@ class TranscriptionModel:
         beam_size: int = 1,
         prelude_forcing: bool = True,
         detect_tempo: TempoDetection = "best-effort",
+        stdout_logger: logging.Logger | None = None,
+        stderr_logger: logging.Logger | None = None,
     ) -> bytes:
         """Same as :meth:`transcribe` but returns a MIDI file as bytes."""
-        beat_grid = self.detect_beat_grid_for(audio, detect_tempo)
+        beat_grid = self.detect_beat_grid_for(
+            audio,
+            detect_tempo,
+            stderr_logger=stderr_logger,
+        )
         events = self.transcribe(
             audio,
             use_sampling=use_sampling,
@@ -638,6 +672,8 @@ class TranscriptionModel:
             no_eos_is_ok=no_eos_is_ok,
             beam_size=beam_size,
             prelude_forcing=prelude_forcing,
+            stdout_logger=stdout_logger,
+            stderr_logger=stderr_logger,
         )
         return self.events_to_midi_bytes(events, beat_grid=beat_grid)
 
@@ -645,6 +681,8 @@ class TranscriptionModel:
         self,
         audio: str | Path | tuple[torch.Tensor, int],
         mode: TempoDetection = "best-effort",
+        *,
+        stderr_logger: logging.Logger | None = None,
     ) -> BeatGrid | None:
         """Detect the beat grid of `audio`, or None if there isn't a usable one.
 
@@ -661,9 +699,9 @@ class TranscriptionModel:
         except BeatDetectionError as e:
             if mode is True:
                 raise
-            print(
-                f"Warning: {e}; falling back to the placeholder tempo",
-                file=sys.stderr,
+            (stderr_logger or logging.getLogger("muscriptor.stderr")).warning(
+                "%s; falling back to the placeholder tempo",
+                e,
             )
             return None
 

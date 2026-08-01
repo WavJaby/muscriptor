@@ -7,16 +7,115 @@ out *as soon as that chunk finishes* — before the rest of the batch is even
 generated.
 """
 
+import io
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 import torch
-
 from muscriptor.events import ChunkBoundary, ProgressEvent
+from muscriptor.diagnostics import diagnostic_stdout, route_iterator
 from muscriptor.transcription_model import TranscriptionModel
 from muscriptor.utils.beats import BeatDetectionError
 
 EOS = 99
+
+
+def test_concurrent_iterators_route_nested_diagnostics_per_call():
+    barrier = threading.Barrier(2)
+    streams = [io.StringIO(), io.StringIO()]
+
+    def run(index):
+        logger = logging.Logger(f"test.muscriptor.nested.{index}")
+        logger.addHandler(logging.StreamHandler(streams[index]))
+
+        def values():
+            barrier.wait(timeout=2)
+            diagnostic_stdout("stream-%s", index)
+            yield index
+
+        return list(route_iterator(values(), logger))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(run, range(2)))
+
+    assert results == [[0], [1]]
+    assert streams[0].getvalue().strip() == "stream-0"
+    assert streams[1].getvalue().strip() == "stream-1"
+
+
+def test_concurrent_transcriptions_keep_diagnostics_in_their_own_streams(
+    monkeypatch,
+):
+    barrier = threading.Barrier(2)
+
+    class FakeModel:
+        _device = torch.device("cpu")
+        _tokenizer = SimpleNamespace(_vocab=object(), frame_rate=100.0)
+        _resolve_batch_size = staticmethod(lambda batch_size, forcing: 1)
+        _instrument_for_program = staticmethod(lambda program: str(program))
+
+        @staticmethod
+        def _load_wav(audio, sample_rate):
+            barrier.wait(timeout=2)
+            return torch.zeros((1, 16_000))
+
+        @staticmethod
+        def _build_conditions(chunk, instrument_group):
+            return [object()]
+
+        @staticmethod
+        def _generate_token_stream(*args, **kwargs):
+            return iter(())
+
+        transcribe = TranscriptionModel.transcribe
+
+    monkeypatch.setattr(
+        "muscriptor.transcription_model.muscriptor.accelerator.synchronize",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "muscriptor.transcription_model.decode_model_tokens",
+        lambda stream, *args, **kwargs: stream,
+    )
+    model = FakeModel()
+    streams = [io.StringIO(), io.StringIO()]
+
+    def stream_logger(index):
+        logger = logging.getLogger(f"test.muscriptor.{index}")
+        logger.handlers.clear()
+        logger.propagate = False
+        logger.setLevel(logging.INFO)
+        logger.addHandler(logging.StreamHandler(streams[index]))
+        return logger
+
+    loggers = [stream_logger(0), stream_logger(1)]
+
+    def run(index):
+        return list(
+            model.transcribe(
+                f"stem-{index}.wav",
+                stdout_logger=loggers[index],
+                stderr_logger=loggers[index],
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(run, range(2)))
+
+    assert results == [
+        [ProgressEvent(completed=0, total=1)],
+        [ProgressEvent(completed=0, total=1)],
+    ]
+    for stream in streams:
+        output = stream.getvalue()
+        assert output.count("[muscriptor] load audio:") == 1
+        assert output.count("[muscriptor] audio:") == 1
+        assert output.count("[muscriptor] build conditions:") == 1
+        assert output.count("[muscriptor] generate total:") == 1
+        assert output.count("[muscriptor] transcribe total:") == 1
 
 
 def _run(batches, *, batch_size, seek_times, no_eos_is_ok=False):

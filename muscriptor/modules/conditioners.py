@@ -12,16 +12,17 @@ import time
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import NamedTuple, Any
+from typing import Any, NamedTuple
+
 import torch
+from einops import rearrange
 from torch import nn
 from torch.nn import functional as F
-from einops import rearrange
 
 import muscriptor.accelerator
+from muscriptor.diagnostics import diagnostic_stdout
 from muscriptor.modules.mel_spectrogram import _MelSpectrogram
 from muscriptor.utils.sampling import length_to_mask
-
 
 ConditionType = tuple[torch.Tensor, torch.Tensor]  # (embedding [B, T, D], mask [B, T])
 
@@ -176,9 +177,11 @@ class MelSpectrogramConditioner(nn.Module):
             if self.log_scale:
                 mel = torch.log(mel + self.eps)
         muscriptor.accelerator.synchronize()
-        print(
-            f"[muscriptor] mel-spec ({wav.shape[0]} × {wav.shape[-1]} samples): "
-            f"{time.perf_counter() - t0:.3f}s"
+        diagnostic_stdout(
+            "[muscriptor] mel-spec (%s × %s samples): %.3fs",
+            wav.shape[0],
+            wav.shape[-1],
+            time.perf_counter() - t0,
         )
         return mel
 
