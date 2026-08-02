@@ -1,12 +1,14 @@
 """Weight download utility with caching in ~/.cache/muscriptor/."""
 
 import hashlib
+import inspect
 import logging
 import os
 import threading
 import urllib.request
 from pathlib import Path
 
+import huggingface_hub.utils as hf_utils
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import (
     GatedRepoError,
@@ -44,14 +46,31 @@ class _LoggingTqdm(tqdm):
             _LOGGER.info("download progress: %s", rendered.strip())
 
 
+def _supports_custom_tqdm() -> bool:
+    try:
+        parameters = inspect.signature(hf_hub_download).parameters
+        return "tqdm_class" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def configure_huggingface_download_logging() -> None:
     """Route future Hub progress bars through the Hugging Face logger."""
     global _DOWNLOAD_PROGRESS_ENABLED
     _DOWNLOAD_PROGRESS_ENABLED = True
+    if not _supports_custom_tqdm():
+        disable_progress = getattr(hf_utils, "disable_progress_bars", None)
+        if disable_progress is not None:
+            disable_progress()
 
 
 def _download_kwargs() -> dict[str, object]:
-    return {"tqdm_class": _LoggingTqdm} if _DOWNLOAD_PROGRESS_ENABLED else {}
+    if _DOWNLOAD_PROGRESS_ENABLED and _supports_custom_tqdm():
+        return {"tqdm_class": _LoggingTqdm}
+    return {}
 
 
 def _http_reporthook(filename: str):

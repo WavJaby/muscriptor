@@ -1,5 +1,6 @@
 """Tests for the friendly authentication errors in utils/download.py."""
 
+import inspect
 import logging
 import threading
 import time
@@ -29,6 +30,34 @@ def test_gated_repo_maps_to_model_download_error(monkeypatch, exc):
     assert "hf auth login" in msg
     assert "HF_TOKEN" in msg
     assert "https://huggingface.co/MuScriptor/muscriptor-medium" in msg
+
+
+def test_download_kwargs_match_installed_hub_signature(monkeypatch):
+    monkeypatch.setattr(dl, "_DOWNLOAD_PROGRESS_ENABLED", True)
+
+    kwargs = dl._download_kwargs()
+
+    assert set(kwargs) <= set(inspect.signature(dl.hf_hub_download).parameters)
+
+
+def test_unsupported_custom_progress_disables_hub_bars(monkeypatch):
+    disabled = False
+
+    def fake_download(repo_id, filename):
+        return repo_id, filename
+
+    def fake_disable():
+        nonlocal disabled
+        disabled = True
+
+    monkeypatch.setattr(dl, "hf_hub_download", fake_download)
+    monkeypatch.setattr(dl.hf_utils, "disable_progress_bars", fake_disable)
+    monkeypatch.setattr(dl, "_DOWNLOAD_PROGRESS_ENABLED", False)
+
+    dl.configure_huggingface_download_logging()
+
+    assert disabled
+    assert dl._download_kwargs() == {}
 
 
 def test_http_download_is_shared_across_threads(monkeypatch, tmp_path):
