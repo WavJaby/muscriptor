@@ -1,5 +1,7 @@
 """Beat-grid detection, for writing real tempo and time signatures into MIDI."""
 
+from __future__ import annotations
+
 import logging
 from dataclasses import dataclass
 from typing import Literal
@@ -18,15 +20,30 @@ MAX_TEMPO_RESIDUAL = 0.05
 MIN_METER_AGREEMENT = 0.9
 
 MIN_BEATS = 8
+MIN_EVENT_SPACING = 0.5
 
+MAX_GRID_OUTLIER_DISTANCE = 0.25
+MAX_GRID_OUTLIER_FRACTION = 0.05
+GRID_FIT_ITERATIONS = 4
 # Marker text prefix recording how far notes were delayed to align bar lines,
 # so `/auralize` can line the synthesis back up with the original audio.
 BAR_OFFSET_MARKER = "muscriptor:bar_offset="
 
 
 class BeatDetectionError(RuntimeError):
-    """No usable beat grid in the audio (too short, or no constant tempo)."""
+    """No usable beat grid, optionally with a rejected tempo fit."""
 
+    def __init__(self, message: str, *, fit: TempoFit | None = None):
+        super().__init__(message)
+        self.fit = fit
+
+
+@dataclass(frozen=True)
+class TempoFit:
+    bpm: float
+    residual_seconds: float
+    outlier_fraction: float
+    beat_count: int
 
 # What to do when the tempo can't be detected: True raises, False doesn't even
 # try (the escape hatch for songs the detector gets wrong), and "best-effort"
@@ -55,6 +72,12 @@ class BeatGrid:
     beats_per_bar: int | None
     # Time of the first detected bar line, in seconds.
     first_downbeat: float
+    residual_seconds: float = 0.0
+    beat_count: int = 0
+    downbeat_count: int = 0
+    coverage_ratio: float = 0.0
+    meter_agreement: float | None = None
+    outlier_fraction: float = 0.0
 
     @property
     def bar_seconds(self) -> float | None:
@@ -76,18 +99,73 @@ class BeatGrid:
         return (bar - self.first_downbeat % bar) % bar
 
 
-def fit_tempo(beats: np.ndarray) -> tuple[float, float]:
-    """Least-squares tempo over the beat sequence.
+def _deduplicate_events(events: np.ndarray, period: float) -> np.ndarray:
+    """Drop detections too close together to represent distinct events."""
+    if len(events) < 2:
+        return events
+    kept = [float(events[0])]
+    for event in events[1:]:
+        if float(event) - kept[-1] >= MIN_EVENT_SPACING * period:
+            kept.append(float(event))
+    return np.asarray(kept)
 
-    Returns (bpm, residual RMS in seconds). Fitting a line through beat index
-    against time beats taking the median inter-beat interval: trackers quantise
-    beats to a frame grid (50 Hz for beat_this), which alone limits median-IBI
-    tempo resolution to a few BPM.
+
+def _musical_beat_numbers(beats: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return cleaned beat times and indices that preserve missing beats."""
+    period = float(np.median(np.diff(beats)))
+    cleaned = _deduplicate_events(beats, period)
+    intervals = np.diff(cleaned)
+    steps = np.maximum(1, np.rint(intervals / period).astype(int))
+    numbers = np.concatenate(([0], np.cumsum(steps)))
+    return cleaned, numbers
+
+
+def fit_tempo(beats: np.ndarray) -> TempoFit:
+    """Least-squares tempo over cleaned musical beat numbers.
+
+    Returns (bpm, residual RMS in seconds). Close duplicate detections are
+    removed and long intervals advance by multiple beat numbers. This prevents
+    one inserted or missing detection from shifting every later beat index.
     """
-    index = np.arange(len(beats))
-    slope, intercept = np.polyfit(index, beats, 1)
-    residual = beats - (intercept + slope * index)
-    return 60.0 / float(slope), float(residual.std())
+    cleaned, numbers = _musical_beat_numbers(beats)
+    inliers = np.ones(len(cleaned), dtype=bool)
+    for _ in range(GRID_FIT_ITERATIONS):
+        slope, intercept = np.polyfit(numbers[inliers], cleaned[inliers], 1)
+        residual = cleaned - (intercept + slope * numbers)
+        inliers = np.abs(residual) <= MAX_GRID_OUTLIER_DISTANCE * slope
+
+    slope, intercept = np.polyfit(numbers[inliers], cleaned[inliers], 1)
+    residual = cleaned - (intercept + slope * numbers)
+    outlier_fraction = 1.0 - float(np.mean(inliers))
+    if outlier_fraction > MAX_GRID_OUTLIER_FRACTION:
+        measured_residual = float(residual.std())
+    else:
+        measured_residual = float(residual[inliers].std())
+    return TempoFit(
+        bpm=60.0 / float(slope),
+        residual_seconds=measured_residual,
+        outlier_fraction=outlier_fraction,
+        beat_count=len(cleaned),
+    )
+
+
+def infer_meter(
+    beats: np.ndarray,
+    downbeats: np.ndarray,
+) -> tuple[int | None, float | None]:
+    """Return the dominant downbeat spacing and its agreement ratio."""
+    if len(downbeats) < 3 or len(beats) < 2:
+        return None, None
+    beat = float(np.median(np.diff(beats)))
+    cleaned_downbeats = _deduplicate_events(downbeats, beat)
+    counts = np.round(np.diff(cleaned_downbeats) / beat).astype(int)
+    counts = counts[counts >= 2]
+    if not len(counts):
+        return None, None
+    values, tally = np.unique(counts, return_counts=True)
+    best = int(tally.argmax())
+    agreement = float(tally[best] / len(counts))
+    return int(values[best]), agreement
 
 
 def infer_beats_per_bar(
@@ -102,18 +180,8 @@ def infer_beats_per_bar(
     subdivides the bar wrongly (reporting two beats per bar for music in 3/4)
     can still be self-consistent here, which is why this stays conservative.
     """
-    if len(downbeats) < 3 or len(beats) < 2:
-        return None
-    beat = float(np.median(np.diff(beats)))
-    counts = np.round(np.diff(downbeats) / beat).astype(int)
-    counts = counts[counts >= 2]
-    if not len(counts):
-        return None
-    values, tally = np.unique(counts, return_counts=True)
-    best = int(tally.argmax())
-    if tally[best] / len(counts) < min_agreement:
-        return None
-    return int(values[best])
+    meter, agreement = infer_meter(beats, downbeats)
+    return meter if agreement is None or agreement >= min_agreement else None
 
 
 def detect_grid(
@@ -158,21 +226,36 @@ def detect_grid(
             f"Only {len(beats)} beats detected, need at least {MIN_BEATS}"
         )
 
-    bpm, residual = fit_tempo(beats)
-    beat_seconds = 60.0 / bpm
-    if residual > MAX_TEMPO_RESIDUAL * beat_seconds:
+    fit = fit_tempo(beats)
+    beat_seconds = 60.0 / fit.bpm
+    if fit.residual_seconds > MAX_TEMPO_RESIDUAL * beat_seconds:
         raise BeatDetectionError(
-            f"The recording has no fixed tempo (beats deviate {residual * 1000:.0f} ms "
-            f"RMS from a constant {bpm:.1f} BPM)"
+            f"The recording has no fixed tempo (beats deviate {fit.residual_seconds * 1000:.0f} ms "
+            f"RMS from a constant {fit.bpm:.1f} BPM)",
+            fit=fit,
         )
 
-    beats_per_bar = infer_beats_per_bar(beats, downbeats)
+    beats_per_bar, meter_agreement = infer_meter(beats, downbeats)
+    if meter_agreement is not None and meter_agreement < MIN_METER_AGREEMENT:
+        beats_per_bar = None
     first_downbeat = float(downbeats[0]) if len(downbeats) else float(beats[0])
     logger.info(
         "detected %.3f BPM, %s, first downbeat %.3fs (beat residual %.1f ms)",
-        bpm,
+        fit.bpm,
         f"{beats_per_bar}/4" if beats_per_bar else "meter unknown",
         first_downbeat,
-        residual * 1000,
+        fit.residual_seconds * 1000,
     )
-    return BeatGrid(bpm=bpm, beats_per_bar=beats_per_bar, first_downbeat=first_downbeat)
+    duration_seconds = wav.shape[-1] / sr
+    coverage_ratio = (float(beats[-1]) - float(beats[0])) / duration_seconds
+    return BeatGrid(
+        bpm=fit.bpm,
+        beats_per_bar=beats_per_bar,
+        first_downbeat=first_downbeat,
+        residual_seconds=fit.residual_seconds,
+        beat_count=fit.beat_count,
+        downbeat_count=len(_deduplicate_events(downbeats, beat_seconds)),
+        coverage_ratio=float(np.clip(coverage_ratio, 0.0, 1.0)),
+        meter_agreement=meter_agreement,
+        outlier_fraction=fit.outlier_fraction,
+    )

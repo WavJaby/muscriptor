@@ -5,7 +5,6 @@ only detect_grid touches the model.
 """
 
 import numpy as np
-
 from muscriptor.utils.beats import (
     BAR_OFFSET_MARKER,
     MAX_TEMPO_RESIDUAL,
@@ -26,22 +25,44 @@ def _beats(bpm=120.0, n=64, start=0.0, drift=0.0):
 
 
 def test_fit_tempo_recovers_tempo():
-    bpm, residual = fit_tempo(_beats(103.437))
-    assert abs(bpm - 103.437) / 103.437 < 1e-3
-    assert residual < 1e-6
+    fit = fit_tempo(_beats(103.437))
+    assert abs(fit.bpm - 103.437) / 103.437 < 1e-3
+    assert fit.residual_seconds < 1e-6
+
+
+def test_fit_tempo_ignores_duplicate_detection():
+    beats = _beats(92.0)
+    beats = np.insert(beats, 12, beats[11] + 0.12)
+    fit = fit_tempo(beats)
+    assert abs(fit.bpm - 92.0) < 1e-6
+    assert fit.residual_seconds < 1e-6
+
+
+def test_fit_tempo_preserves_missing_beat_number():
+    beats = np.delete(_beats(92.0), 12)
+    fit = fit_tempo(beats)
+    assert abs(fit.bpm - 92.0) < 1e-6
+    assert fit.residual_seconds < 1e-6
 
 
 def test_tempo_residual_gate_rejects_drifting_beats():
     """A 15% tempo ramp must fail the constant-tempo gate; steady beats pass."""
     for drift, should_pass in ((0.0, True), (0.15, False)):
-        bpm, residual = fit_tempo(_beats(96.0, drift=drift))
-        passes = residual < MAX_TEMPO_RESIDUAL * (60.0 / bpm)
+        fit = fit_tempo(_beats(96.0, drift=drift))
+        passes = fit.residual_seconds < MAX_TEMPO_RESIDUAL * (60.0 / fit.bpm)
         assert passes is should_pass
 
 
 def test_infer_beats_per_bar_unanimous():
     beats = _beats(103.437, n=200)
     downbeats = beats[::4]
+    assert infer_beats_per_bar(beats, downbeats) == 4
+
+
+def test_infer_beats_per_bar_ignores_duplicate_downbeat():
+    beats = _beats(92.0, n=200)
+    downbeats = beats[::4]
+    downbeats = np.insert(downbeats, 3, downbeats[2] + 0.12)
     assert infer_beats_per_bar(beats, downbeats) == 4
 
 
