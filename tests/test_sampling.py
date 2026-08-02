@@ -1,13 +1,13 @@
 """Tests for muscriptor/utils/sampling.py."""
 
 import torch
-
 from muscriptor.utils.sampling import (
     length_to_mask,
     multinomial,
+    sample_from_probs,
+    sample_stratified,
     sample_top_k,
     sample_top_p,
-    sample_stratified,
 )
 
 
@@ -98,3 +98,24 @@ def test_sample_stratified_shape():
     probs = torch.softmax(torch.randn(2, 12), dim=-1)
     out = sample_stratified(probs, special_token=0, first_temp=1.0)
     assert out.shape == (2, 1)
+
+
+def test_private_generators_with_same_seed_are_order_independent():
+    probs = torch.tensor([[0.1, 0.2, 0.3, 0.4]])
+    first = torch.Generator().manual_seed(123)
+    second = torch.Generator().manual_seed(123)
+
+    first_draws = [sample_from_probs(probs, generator=first).item() for _ in range(8)]
+    second_draws = [sample_from_probs(probs, generator=second).item() for _ in range(8)]
+
+    assert first_draws == second_draws
+
+
+def test_sampling_with_private_generator_does_not_advance_global_rng():
+    probs = torch.tensor([[0.1, 0.2, 0.3, 0.4]])
+    torch.manual_seed(456)
+    before = torch.random.get_rng_state()
+
+    sample_from_probs(probs, generator=torch.Generator().manual_seed(789))
+
+    assert torch.equal(torch.random.get_rng_state(), before)

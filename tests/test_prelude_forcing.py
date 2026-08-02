@@ -19,7 +19,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from muscriptor.events import (
     ChunkBoundary,
     NoteEndEvent,
@@ -33,6 +32,7 @@ from muscriptor.modules.conditioners import ConditioningProvider
 from muscriptor.tokenizer.mt3 import MT3Tokenizer
 from muscriptor.tokenizer.notes import NoteEvent, TieNoteEvent, build_event_vocab
 from muscriptor.transcription_model import TranscriptionModel
+
 from tests.encode_helpers import encode_index_map, encode_note_events, note_event2event
 
 _MAX_SHIFT_STEPS = 1001
@@ -425,3 +425,33 @@ def test_generate_beam_search_respects_prompt(tiny_model):
         )
     )
     assert tokens[:2] == [5, 3]
+
+
+def test_sampling_prompt_does_not_consume_private_generator(tiny_model):
+    generator = torch.Generator().manual_seed(123)
+    before = generator.get_state()
+
+    _tokens(
+        tiny_model.generate(
+            prompt=torch.tensor([[5, 3, 9]]),
+            max_gen_len=3,
+            num_samples=1,
+            use_sampling=True,
+            generator=generator,
+        )
+    )
+
+    assert torch.equal(generator.get_state(), before)
+
+
+def test_beam_search_rejects_sampling_generator(tiny_model):
+    with pytest.raises(ValueError, match="beam_size=1"):
+        _tokens(
+            tiny_model.generate(
+                max_gen_len=3,
+                num_samples=1,
+                beam_size=2,
+                early_stop_on_token=7,
+                generator=torch.Generator().manual_seed(123),
+            )
+        )

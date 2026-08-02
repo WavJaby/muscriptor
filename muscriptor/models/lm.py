@@ -241,6 +241,8 @@ class LMModel(nn.Module):
         top_p: float = 0.0,
         cfg_coef: float | None = None,
         forbidden_tokens: torch.Tensor | None = None,
+        sample_mask: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:  # [B]
         logits = self._compute_logits(
             sequence,
@@ -252,7 +254,18 @@ class LMModel(nn.Module):
         )
         if use_sampling and temp > 0.0:
             probs = torch.softmax(logits / temp, dim=-1)
-            next_tokens = utils.sample_from_probs(probs, top_p=top_p, top_k=top_k)[:, 0]
+            if sample_mask is None:
+                sample_mask = torch.ones(
+                    logits.shape[0], device=logits.device, dtype=torch.bool
+                )
+            next_tokens = torch.argmax(logits, dim=-1)
+            if sample_mask.any():
+                next_tokens[sample_mask] = utils.sample_from_probs(
+                    probs[sample_mask],
+                    top_p=top_p,
+                    top_k=top_k,
+                    generator=generator,
+                )[:, 0]
         else:
             next_tokens = torch.argmax(logits, dim=-1)  # [B]
         return next_tokens  # [B]
@@ -277,6 +290,7 @@ class LMModel(nn.Module):
         beam_size: int = 1,
         beam_length_score_alpha: float = 0.75,
         forbidden_tokens: torch.Tensor | list[int] | None = None,
+        generator: torch.Generator | None = None,
     ) -> Iterator[torch.Tensor]:
         """Autoregressively generate tokens, yielding one timestep at a time.
 
@@ -292,6 +306,8 @@ class LMModel(nn.Module):
             assert early_stop_on_token is not None, (
                 "beam search requires early_stop_on_token"
             )
+            if generator is not None:
+                raise ValueError("generator is only supported with beam_size=1")
         device = self.emb.weight.device
 
         if forbidden_tokens is not None and not isinstance(
@@ -374,7 +390,11 @@ class LMModel(nn.Module):
                 prompt = torch.repeat_interleave(prompt, beam_size, dim=0)
             gen_sequence[:, 1 : 1 + PT] = prompt
             ungenerated_steps = (gen_sequence == ungenerated).nonzero()[:, 1]
-            start_offset = max(0, int(ungenerated_steps.amin()) - 1)
+            start_offset = (
+                max(0, int(ungenerated_steps.amin()) - 1)
+                if ungenerated_steps.numel()
+                else max_gen_len
+            )
 
         prepend_length = sum(cond.shape[1] for cond, _ in cfg_conditions.values())
         cache_batch_size = eff_batch * (1 if cfg_coef == 1.0 else 2)
@@ -409,6 +429,7 @@ class LMModel(nn.Module):
                         if done:
                             break
 
+                    this_gen_step = gen_sequence[:, offset + 1]
                     next_token = self._sample_next_token(
                         input_,
                         cfg_conditions,
@@ -420,6 +441,8 @@ class LMModel(nn.Module):
                         top_p=top_p,
                         cfg_coef=cfg_coef,
                         forbidden_tokens=forbidden_tokens,
+                        sample_mask=this_gen_step == ungenerated,
+                        generator=generator,
                     )  # [B]
 
                     input_T = input_.shape[-1]
@@ -429,7 +452,6 @@ class LMModel(nn.Module):
                         increment=input_T + (prepend_length if first_iter else 0),
                     )
 
-                    this_gen_step = gen_sequence[:, offset + 1]
                     next_token = torch.where(
                         this_gen_step == ungenerated, next_token, this_gen_step
                     )

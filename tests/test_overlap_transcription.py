@@ -16,6 +16,7 @@ from muscriptor.overlap import (
     OverlapWindow,
     match_note_events,
 )
+from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.tokenizer.mt3 import MT3Tokenizer
 from muscriptor.tokenizer.notes import NoteEvent, TieNoteEvent
 from muscriptor.transcription_model import TranscriptionModel
@@ -97,6 +98,57 @@ def test_overlap_window_defaults_and_stride():
     assert DEFAULT_OVERLAP_WINDOW.replay_seconds == 0.6
     assert DEFAULT_OVERLAP_WINDOW.verification_seconds == 0.4
     assert DEFAULT_OVERLAP_WINDOW.stride_seconds == 4.0
+
+
+def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
+    tie = tokenizer._token_index[("tie", 0)]
+    program = tokenizer._token_index[("program", 0)]
+    pitch = tokenizer._token_index[("pitch", 60)]
+    varied_pitches = [tokenizer._token_index[("pitch", p)] for p in range(60, 68)]
+    primary = [tie] + [program, pitch] * 40 + [_EOS]
+    overlap_candidate = [tie, program] + [pitch] * 32 + [_EOS]
+    tie_candidate = [program] + varied_pitches * 4 + [_EOS]
+    scripts = [primary, overlap_candidate, tie_candidate]
+    calls = 0
+
+    def generate(prompt=None, **kwargs):
+        nonlocal calls
+        script = scripts[calls]
+        calls += 1
+        if prompt is not None:
+            yield from (torch.tensor([token]) for token in prompt[0].tolist())
+        yield from (torch.tensor([token]) for token in script)
+
+    model = _bare_model(tokenizer)
+    model._model = SimpleNamespace(generate=generate)
+    stream = list(
+        model._generate_token_stream(
+            [object()],
+            [0.0],
+            batch_size=1,
+            max_gen_len=256,
+            use_sampling=False,
+            temperature=1.0,
+            cfg_coef=1.0,
+            no_eos_is_ok=True,
+            prelude_forcing=True,
+            overlap_window=DEFAULT_OVERLAP_WINDOW,
+            anomaly_mode="recovery",
+            anomaly_config=DEFAULT_ANOMALY_CONFIG,
+            recovery_seed=7,
+        )
+    )
+
+    recovery = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    emitted_tokens = [item for item in stream if isinstance(item, int)]
+
+    assert calls == 3
+    assert recovery.selected_candidate == "tie_only"
+    assert recovery.trigger_reason == "repetition_and_time_stall"
+    assert emitted_tokens == [tie] + tie_candidate[:-1]
+    assert emitted_tokens != primary[:-1]
 
 
 @pytest.mark.parametrize(

@@ -47,6 +47,13 @@ from muscriptor.overlap import (
     OverlapWindow,
     match_note_events,
 )
+from muscriptor.recovery import (
+    RecoveryDiagnosticsEvent,
+    derive_recovery_seed,
+    evaluate_candidate,
+    make_recovery_generator,
+    select_candidate,
+)
 from muscriptor.tokenizer.mt3 import (
     MT3_FULL_PLUS_GROUP_NAMES,
     MT3Tokenizer,
@@ -369,7 +376,8 @@ class TranscriptionModel:
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
         _overlap_window: OverlapWindow | None = None,
-        anomaly_mode: AnomalyMode = "diagnostics",
+        anomaly_mode: AnomalyMode = "recovery",
+        recovery_seed: int = 0,
         _anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
     ) -> Iterator[
         NoteStartEvent
@@ -377,6 +385,7 @@ class TranscriptionModel:
         | ProgressEvent
         | OverlapDiagnosticsEvent
         | GenerationAnomalyEvent
+        | RecoveryDiagnosticsEvent
     ]:
         """Transcribe audio into a stream of note events.
 
@@ -410,6 +419,12 @@ class TranscriptionModel:
         isolated.
         """
         batch_size = self._resolve_batch_size(batch_size, prelude_forcing)
+        if recovery_seed < 0:
+            raise ValueError("recovery_seed must be non-negative")
+        if anomaly_mode == "recovery" and (not prelude_forcing or beam_size != 1):
+            raise ValueError(
+                "recovery requires prelude_forcing=True, batch_size=1, and beam_size=1"
+            )
         overlap_window = (
             _overlap_window or DEFAULT_OVERLAP_WINDOW if prelude_forcing else None
         )
@@ -498,6 +513,7 @@ class TranscriptionModel:
                 overlap_window=overlap_window,
                 anomaly_mode=anomaly_mode,
                 anomaly_config=_anomaly_config,
+                recovery_seed=recovery_seed,
                 stdout_logger=stdout_logger,
                 stderr_logger=stderr_logger,
             ),
@@ -555,6 +571,7 @@ class TranscriptionModel:
         overlap_window: OverlapWindow | None = None,
         anomaly_mode: AnomalyMode = "off",
         anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
+        recovery_seed: int = 0,
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
     ) -> Iterator[
@@ -563,6 +580,7 @@ class TranscriptionModel:
         | ProgressEvent
         | OverlapDiagnosticsEvent
         | GenerationAnomalyEvent
+        | RecoveryDiagnosticsEvent
     ]:
         """Generate tokens and yield them per chunk, as soon as they are ready.
 
@@ -599,6 +617,7 @@ class TranscriptionModel:
                 overlap_window,
                 anomaly_mode,
                 anomaly_config,
+                recovery_seed,
                 stdout_logger,
                 stderr_logger,
             )
@@ -704,6 +723,7 @@ class TranscriptionModel:
         overlap_window: OverlapWindow | None,
         anomaly_mode: AnomalyMode,
         anomaly_config: AnomalyMonitorConfig,
+        recovery_seed: int,
         stdout_logger: logging.Logger | None,
         stderr_logger: logging.Logger | None,
     ) -> Iterator[
@@ -712,6 +732,7 @@ class TranscriptionModel:
         | ProgressEvent
         | OverlapDiagnosticsEvent
         | GenerationAnomalyEvent
+        | RecoveryDiagnosticsEvent
     ]:
         """Generate sequential chunks with tie/overlap teacher forcing."""
         eos_id = self._tokenizer.eos_id
@@ -751,6 +772,8 @@ class TranscriptionModel:
             ended = False
             forced_tokens_remaining = len(prompt_ids)
             monitor = GenerationAnomalyMonitor(anomaly_mode, anomaly_config)
+            trigger_reason: str | None = None
+            trigger_token_index = 0
             for step in route_iterator(
                 self._model.generate(
                     prompt=prompt,
@@ -771,13 +794,110 @@ class TranscriptionModel:
                 if token == eos_id:
                     ended = True
                     break
-                tracker.feed(token)
                 chunk_tokens.append(token)
                 if forced_tokens_remaining:
                     forced_tokens_remaining -= 1
                 else:
-                    monitor.observe(self._tokenizer._vocab[token])
-                yield token
+                    decision = monitor.observe(self._tokenizer._vocab[token])
+                    if decision.action == "request_recovery" and trigger_reason is None:
+                        trigger_reason = decision.trigger_reason or "anomaly_score"
+                        trigger_token_index = len(chunk_tokens) - len(prompt_ids)
+                if anomaly_mode != "recovery":
+                    tracker.feed(token)
+                    yield token
+
+            primary_ended = ended
+            selected_tokens = chunk_tokens
+            recovery_event: RecoveryDiagnosticsEvent | None = None
+            if anomaly_mode == "recovery" and trigger_reason is not None:
+                seed = derive_recovery_seed(recovery_seed, chunk_index, 0)
+                open_keys = tracker.open_keys()
+                candidate_specs = (
+                    ("overlap_replay", prompt_ids),
+                    ("tie_only", self._tokenizer.tie_section_token_ids(open_keys)),
+                )
+                candidate_tokens: dict[str, list[int]] = {}
+                candidate_diagnostics = []
+                for name, candidate_prompt_ids in candidate_specs:
+                    candidate_prompt = torch.tensor(
+                        [candidate_prompt_ids], device=self._device, dtype=torch.long
+                    )
+                    tokens: list[int] = []
+                    candidate_ended = False
+                    generator = make_recovery_generator(self._device, seed)
+                    for step in route_iterator(
+                        self._model.generate(
+                            prompt=candidate_prompt,
+                            conditions=[condition],
+                            max_gen_len=max_gen_len,
+                            use_sampling=True,
+                            temp=temperature,
+                            top_k=0,
+                            top_p=0.0,
+                            cfg_coef=cfg_coef,
+                            early_stop_on_token=eos_id,
+                            beam_size=1,
+                            forbidden_tokens=forbidden_tokens,
+                            generator=generator,
+                        ),
+                        stdout_logger,
+                    ):
+                        token = int(step[0])
+                        if token == eos_id:
+                            candidate_ended = True
+                            break
+                        tokens.append(token)
+                    candidate_tokens[name] = tokens
+                    candidate_diagnostics.append(
+                        evaluate_candidate(
+                            name,
+                            tokens,
+                            len(candidate_prompt_ids),
+                            candidate_ended,
+                            self._tokenizer._vocab,
+                        )
+                    )
+
+                try:
+                    selected_name, selection_reason = select_candidate(
+                        tuple(candidate_diagnostics)
+                    )
+                    selected_tokens = candidate_tokens[selected_name]
+                    ended = True
+                except RuntimeError as recovery_error:
+                    primary = evaluate_candidate(
+                        "primary",
+                        chunk_tokens,
+                        len(prompt_ids),
+                        ended,
+                        self._tokenizer._vocab,
+                    )
+                    candidate_diagnostics.append(primary)
+                    if not primary.structural_valid:
+                        raise RuntimeError(
+                            f"chunk {chunk_index} recovery produced no valid candidate"
+                        ) from recovery_error
+                    selected_name = "primary"
+                    selection_reason = "recovery_candidates_invalid_primary_fallback"
+                    selected_tokens = chunk_tokens
+                recovery_event = RecoveryDiagnosticsEvent(
+                    chunk_index=chunk_index,
+                    seek_time=seek,
+                    trigger_reason=trigger_reason,
+                    trigger_token_index=trigger_token_index,
+                    base_seed=recovery_seed,
+                    derived_seed=seed,
+                    attempt=0,
+                    execution="sequential",
+                    candidates=tuple(candidate_diagnostics),
+                    selected_candidate=selected_name,
+                    selection_reason=selection_reason,
+                )
+
+            if anomaly_mode == "recovery":
+                for token in selected_tokens:
+                    tracker.feed(token)
+                    yield token
 
             if not ended:
                 message = (
@@ -798,8 +918,10 @@ class TranscriptionModel:
                 yield GenerationAnomalyEvent(
                     chunk_index=chunk_index,
                     seek_time=seek,
-                    summary=monitor.finalize(ended),
+                    summary=monitor.finalize(primary_ended),
                 )
+            if recovery_event is not None:
+                yield recovery_event
 
             if chunk_index > 0 and overlap_window is not None:
                 verification_start = seek + overlap_window.replay_seconds
@@ -813,7 +935,7 @@ class TranscriptionModel:
                 )
                 candidate = TranscriptionModel._note_events_in_range(
                     self,
-                    chunk_tokens,
+                    selected_tokens,
                     seek,
                     verification_start,
                     verification_end,
@@ -827,7 +949,7 @@ class TranscriptionModel:
                     match=match_note_events(reference, candidate),
                 )
 
-            previous_tokens = chunk_tokens
+            previous_tokens = selected_tokens
             previous_seek = seek
             yield ProgressEvent(completed=chunk_index + 1, total=total)
 
@@ -936,7 +1058,8 @@ class TranscriptionModel:
         no_eos_is_ok: bool = True,
         beam_size: int = 1,
         prelude_forcing: bool = True,
-        anomaly_mode: AnomalyMode = "diagnostics",
+        anomaly_mode: AnomalyMode = "recovery",
+        recovery_seed: int = 0,
         detect_tempo: TempoDetection = "best-effort",
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
@@ -958,6 +1081,7 @@ class TranscriptionModel:
             beam_size=beam_size,
             prelude_forcing=prelude_forcing,
             anomaly_mode=anomaly_mode,
+            recovery_seed=recovery_seed,
             stdout_logger=stdout_logger,
             stderr_logger=stderr_logger,
         )
@@ -999,6 +1123,7 @@ class TranscriptionModel:
             | ProgressEvent
             | OverlapDiagnosticsEvent
             | GenerationAnomalyEvent
+            | RecoveryDiagnosticsEvent
         ],
         beat_grid: BeatGrid | None = None,
     ) -> bytes:
@@ -1013,7 +1138,12 @@ class TranscriptionModel:
         for ev in events:
             if isinstance(
                 ev,
-                (ProgressEvent, OverlapDiagnosticsEvent, GenerationAnomalyEvent),
+                (
+                    ProgressEvent,
+                    OverlapDiagnosticsEvent,
+                    GenerationAnomalyEvent,
+                    RecoveryDiagnosticsEvent,
+                ),
             ):
                 continue
             if isinstance(ev, NoteStartEvent):

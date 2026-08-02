@@ -12,6 +12,7 @@ import typer
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
 from muscriptor.generation_anomaly import GenerationAnomalyEvent
 from muscriptor.overlap import OverlapDiagnosticsEvent
+from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.tokenizer.mt3 import (
     MT3_FULL_PLUS_GROUP_NAMES,
     resolve_instrument_names,
@@ -47,7 +48,8 @@ def _event_to_dict(
     ev: NoteStartEvent
     | NoteEndEvent
     | OverlapDiagnosticsEvent
-    | GenerationAnomalyEvent,
+    | GenerationAnomalyEvent
+    | RecoveryDiagnosticsEvent,
 ) -> dict:
     if isinstance(ev, NoteStartEvent):
         return {"type": "start", **dataclasses.asdict(ev)}
@@ -55,6 +57,8 @@ def _event_to_dict(
         return {"type": "overlap_diagnostics", **dataclasses.asdict(ev)}
     if isinstance(ev, GenerationAnomalyEvent):
         return {"type": "generation_anomaly", **dataclasses.asdict(ev)}
+    if isinstance(ev, RecoveryDiagnosticsEvent):
+        return {"type": "recovery_diagnostics", **dataclasses.asdict(ev)}
     return {
         "type": "end",
         "end_time": ev.end_time,
@@ -175,15 +179,22 @@ def transcribe(
         ),
     ] = True,
     anomaly_mode: Annotated[
-        Literal["off", "diagnostics"],
+        Literal["off", "diagnostics", "recovery"],
         typer.Option(
             "--anomaly-mode",
             help=(
-                "Rolling issue-1 monitor: diagnostics records metrics without "
-                "changing output; off performs no monitoring"
+                "Issue-1 monitor: recovery replaces anomalous chunks; "
+                "diagnostics only records metrics; off disables monitoring"
             ),
         ),
-    ] = "diagnostics",
+    ] = "recovery",
+    recovery_seed: Annotated[
+        int,
+        typer.Option(
+            "--recovery-seed",
+            help="Base seed used only for anomaly recovery candidates",
+        ),
+    ] = 0,
     auralize: Annotated[
         Path | None,
         typer.Option(
@@ -294,6 +305,7 @@ def transcribe(
         beam_size=beam_size,
         prelude_forcing=prelude_forcing,
         anomaly_mode=anomaly_mode,
+        recovery_seed=recovery_seed,
     )
 
     if format == OutputFormat.midi:

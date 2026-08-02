@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from muscriptor.generation_anomaly import GenerationAnomalyEvent
 from muscriptor.overlap import OverlapDiagnosticsEvent
+from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.tokenizer.notes import (
     MINIMUM_NOTE_DURATION_SEC,
     Event,
@@ -239,6 +240,7 @@ def decode_model_tokens(
         | ProgressEvent
         | OverlapDiagnosticsEvent
         | GenerationAnomalyEvent
+        | RecoveryDiagnosticsEvent
     ],
     vocab: list[Event],
     instrument_for_program: Callable[[int], str],
@@ -249,6 +251,7 @@ def decode_model_tokens(
     | ProgressEvent
     | OverlapDiagnosticsEvent
     | GenerationAnomalyEvent
+    | RecoveryDiagnosticsEvent
 ]:
     """Stream model token indices straight into NoteStart/NoteEnd events.
 
@@ -299,7 +302,13 @@ def decode_model_tokens(
 
     for item in stream:
         if isinstance(
-            item, (ProgressEvent, OverlapDiagnosticsEvent, GenerationAnomalyEvent)
+            item,
+            (
+                ProgressEvent,
+                OverlapDiagnosticsEvent,
+                GenerationAnomalyEvent,
+                RecoveryDiagnosticsEvent,
+            ),
         ):
             # Advisory signals pass through without touching note state.
             yield item

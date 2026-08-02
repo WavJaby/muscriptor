@@ -34,6 +34,7 @@ from starlette.background import BackgroundTask
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
 from muscriptor.generation_anomaly import GenerationAnomalyEvent
 from muscriptor.overlap import OverlapDiagnosticsEvent
+from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.soundfonts import SF3_URL
 from muscriptor.tokenizer.mt3 import MT3_FULL_PLUS_GROUP_NAMES
 from muscriptor.transcription_model import TranscriptionModel
@@ -70,7 +71,8 @@ def event_to_dict(
     ev: NoteStartEvent
     | NoteEndEvent
     | OverlapDiagnosticsEvent
-    | GenerationAnomalyEvent,
+    | GenerationAnomalyEvent
+    | RecoveryDiagnosticsEvent,
 ) -> dict:
     if isinstance(ev, NoteStartEvent):
         return {"type": "start", **dataclasses.asdict(ev)}
@@ -78,6 +80,8 @@ def event_to_dict(
         return {"type": "overlap_diagnostics", **dataclasses.asdict(ev)}
     if isinstance(ev, GenerationAnomalyEvent):
         return {"type": "generation_anomaly", **dataclasses.asdict(ev)}
+    if isinstance(ev, RecoveryDiagnosticsEvent):
+        return {"type": "recovery_diagnostics", **dataclasses.asdict(ev)}
     return {
         "type": "end",
         "end_time": ev.end_time,
@@ -193,7 +197,8 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
         instruments: Annotated[list[str], Form(default_factory=list)],
         # "true" fails loudly on tempo detection errors, "false" doesn't even try
         detect_tempo: Annotated[TempoDetection, Form()] = "best-effort",
-        anomaly_mode: Annotated[str, Form()] = "diagnostics",
+        anomaly_mode: Annotated[str, Form()] = "recovery",
+        recovery_seed: Annotated[int, Form()] = 0,
         x_client_id: Annotated[str | None, Header()] = None,
     ) -> StreamingResponse:
         data = await file.read()
@@ -220,10 +225,15 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                 status_code=400,
                 detail=f"unknown instrument name(s): {', '.join(unknown)}",
             )
-        if anomaly_mode not in ("off", "diagnostics"):
+        if anomaly_mode not in ("off", "diagnostics", "recovery"):
             raise HTTPException(
                 status_code=400,
-                detail="anomaly_mode must be 'off' or 'diagnostics'",
+                detail="anomaly_mode must be 'off', 'diagnostics', or 'recovery'",
+            )
+        if recovery_seed < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="recovery_seed must be non-negative",
             )
 
         # Acquire the single-transcription lock, preempting only a resubmit from
@@ -250,6 +260,7 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     batch_size=1,
                     no_eos_is_ok=True,
                     anomaly_mode=anomaly_mode,
+                    recovery_seed=recovery_seed,
                 ):
                     # A newer request preempted this run — stop generating
                     # (closing the model.transcribe generator) and release the
@@ -269,7 +280,12 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                         yield f"data: {payload}\n\n"
                         continue
                     if isinstance(
-                        ev, (OverlapDiagnosticsEvent, GenerationAnomalyEvent)
+                        ev,
+                        (
+                            OverlapDiagnosticsEvent,
+                            GenerationAnomalyEvent,
+                            RecoveryDiagnosticsEvent,
+                        ),
                     ):
                         yield f"data: {json.dumps(event_to_dict(ev))}\n\n"
                         continue
