@@ -8,11 +8,12 @@ exactly one matching :class:`NoteEndEvent` (same `index`) later in the stream.
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
+from muscriptor.generation_anomaly import GenerationAnomalyEvent
+from muscriptor.overlap import OverlapDiagnosticsEvent
 from muscriptor.tokenizer.notes import (
     MINIMUM_NOTE_DURATION_SEC,
     Event,
 )
-
 
 _DRUM_INSTRUMENT = "drums"
 
@@ -232,11 +233,23 @@ class OpenNoteTracker:
 
 
 def decode_model_tokens(
-    stream: Iterator[int | ChunkBoundary | ProgressEvent],
+    stream: Iterator[
+        int
+        | ChunkBoundary
+        | ProgressEvent
+        | OverlapDiagnosticsEvent
+        | GenerationAnomalyEvent
+    ],
     vocab: list[Event],
     instrument_for_program: Callable[[int], str],
     frame_rate: int = 100,
-) -> Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent]:
+) -> Iterator[
+    NoteStartEvent
+    | NoteEndEvent
+    | ProgressEvent
+    | OverlapDiagnosticsEvent
+    | GenerationAnomalyEvent
+]:
     """Stream model token indices straight into NoteStart/NoteEnd events.
 
     ``stream`` interleaves :class:`ChunkBoundary` markers with token indices:
@@ -285,9 +298,10 @@ def decode_model_tokens(
                 )
 
     for item in stream:
-        if isinstance(item, ProgressEvent):
-            # Advisory progress signal — pass straight through, untouched by
-            # the decode state machine.
+        if isinstance(
+            item, (ProgressEvent, OverlapDiagnosticsEvent, GenerationAnomalyEvent)
+        ):
+            # Advisory signals pass through without touching note state.
             yield item
             continue
         yield from events_for(tracker.feed(item))

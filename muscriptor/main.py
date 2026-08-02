@@ -10,6 +10,8 @@ from typing import Annotated, Literal
 import typer
 
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
+from muscriptor.generation_anomaly import GenerationAnomalyEvent
+from muscriptor.overlap import OverlapDiagnosticsEvent
 from muscriptor.tokenizer.mt3 import (
     MT3_FULL_PLUS_GROUP_NAMES,
     resolve_instrument_names,
@@ -41,9 +43,18 @@ class OutputFormat(str, Enum):
     jsonl = "jsonl"
 
 
-def _event_to_dict(ev: NoteStartEvent | NoteEndEvent) -> dict:
+def _event_to_dict(
+    ev: NoteStartEvent
+    | NoteEndEvent
+    | OverlapDiagnosticsEvent
+    | GenerationAnomalyEvent,
+) -> dict:
     if isinstance(ev, NoteStartEvent):
         return {"type": "start", **dataclasses.asdict(ev)}
+    if isinstance(ev, OverlapDiagnosticsEvent):
+        return {"type": "overlap_diagnostics", **dataclasses.asdict(ev)}
+    if isinstance(ev, GenerationAnomalyEvent):
+        return {"type": "generation_anomaly", **dataclasses.asdict(ev)}
     return {
         "type": "end",
         "end_time": ev.end_time,
@@ -163,6 +174,16 @@ def transcribe(
             ),
         ),
     ] = True,
+    anomaly_mode: Annotated[
+        Literal["off", "diagnostics"],
+        typer.Option(
+            "--anomaly-mode",
+            help=(
+                "Rolling issue-1 monitor: diagnostics records metrics without "
+                "changing output; off performs no monitoring"
+            ),
+        ),
+    ] = "diagnostics",
     auralize: Annotated[
         Path | None,
         typer.Option(
@@ -272,6 +293,7 @@ def transcribe(
         no_eos_is_ok=not strict_eos,
         beam_size=beam_size,
         prelude_forcing=prelude_forcing,
+        anomaly_mode=anomaly_mode,
     )
 
     if format == OutputFormat.midi:

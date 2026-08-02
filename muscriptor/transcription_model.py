@@ -26,6 +26,13 @@ from muscriptor.events import (
     ProgressEvent,
     decode_model_tokens,
 )
+from muscriptor.generation_anomaly import (
+    DEFAULT_ANOMALY_CONFIG,
+    AnomalyMode,
+    AnomalyMonitorConfig,
+    GenerationAnomalyEvent,
+    GenerationAnomalyMonitor,
+)
 from muscriptor.models.lm import LMModel, TorchAutocast
 from muscriptor.modules.conditioners import (
     ClassConditioner,
@@ -33,6 +40,12 @@ from muscriptor.modules.conditioners import (
     ConditioningProvider,
     MelSpectrogramConditioner,
     WavCondition,
+)
+from muscriptor.overlap import (
+    DEFAULT_OVERLAP_WINDOW,
+    OverlapDiagnosticsEvent,
+    OverlapWindow,
+    match_note_events,
 )
 from muscriptor.tokenizer.mt3 import (
     MT3_FULL_PLUS_GROUP_NAMES,
@@ -42,6 +55,7 @@ from muscriptor.tokenizer.mt3 import (
 from muscriptor.tokenizer.notes import (
     DRUM_PROGRAM,
     Note,
+    NoteEvent,
     trim_overlapping_notes,
     validate_notes,
 )
@@ -354,7 +368,16 @@ class TranscriptionModel:
         prelude_forcing: bool = True,
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
-    ) -> Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent]:
+        _overlap_window: OverlapWindow | None = None,
+        anomaly_mode: AnomalyMode = "diagnostics",
+        _anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
+    ) -> Iterator[
+        NoteStartEvent
+        | NoteEndEvent
+        | ProgressEvent
+        | OverlapDiagnosticsEvent
+        | GenerationAnomalyEvent
+    ]:
         """Transcribe audio into a stream of note events.
 
         See the README for full argument documentation and the streaming /
@@ -387,6 +410,9 @@ class TranscriptionModel:
         isolated.
         """
         batch_size = self._resolve_batch_size(batch_size, prelude_forcing)
+        overlap_window = (
+            _overlap_window or DEFAULT_OVERLAP_WINDOW if prelude_forcing else None
+        )
 
         # Exact names only here — the CLI resolves abbreviations before
         # calling in (resolve_instrument_names).
@@ -416,27 +442,39 @@ class TranscriptionModel:
         total_duration = total_samples / _SAMPLE_RATE
 
         segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
-        num_chunks = math.ceil(total_samples / segment_samples)
+        stride_seconds = (
+            overlap_window.stride_seconds
+            if overlap_window is not None
+            else _SEGMENT_DURATION
+        )
+        if total_samples <= segment_samples:
+            num_chunks = 1
+        else:
+            num_chunks = 1 + math.ceil(
+                (total_duration - _SEGMENT_DURATION) / stride_seconds
+            )
         max_gen_len = 2000
         (stderr_logger or logging.getLogger("muscriptor.stderr")).info(
-            "[muscriptor] audio: %.1fs → %s chunk(s) of %ss",
+            "[muscriptor] audio: %.1fs → %s chunk(s) of %ss (stride %.1fs)",
             total_duration,
             num_chunks,
             _SEGMENT_DURATION,
+            stride_seconds,
         )
 
         with _timed("build conditions", timings, stderr_logger):
             all_conditions: list[ConditioningAttributes] = []
             seek_times: list[float] = []
             for i in range(num_chunks):
-                start = i * segment_samples
+                seek_time = i * stride_seconds
+                start = round(seek_time * _SAMPLE_RATE)
                 chunk = wav[:, start : start + segment_samples]
                 if chunk.shape[-1] < segment_samples:
                     chunk = F.pad(chunk, (0, segment_samples - chunk.shape[-1]))
                 all_conditions.append(
                     self._build_conditions(chunk, instrument_group)[0]
                 )
-                seek_times.append(i * _SEGMENT_DURATION)
+                seek_times.append(seek_time)
 
         t_gen = time.perf_counter()
 
@@ -457,6 +495,9 @@ class TranscriptionModel:
                 prelude_forcing,
                 beam_size,
                 forbidden_tokens,
+                overlap_window=overlap_window,
+                anomaly_mode=anomaly_mode,
+                anomaly_config=_anomaly_config,
                 stdout_logger=stdout_logger,
                 stderr_logger=stderr_logger,
             ),
@@ -511,9 +552,18 @@ class TranscriptionModel:
         prelude_forcing: bool = True,
         beam_size: int = 1,
         forbidden_tokens: torch.Tensor | None = None,
+        overlap_window: OverlapWindow | None = None,
+        anomaly_mode: AnomalyMode = "off",
+        anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
-    ) -> Iterator[int | ChunkBoundary | ProgressEvent]:
+    ) -> Iterator[
+        int
+        | ChunkBoundary
+        | ProgressEvent
+        | OverlapDiagnosticsEvent
+        | GenerationAnomalyEvent
+    ]:
         """Generate tokens and yield them per chunk, as soon as they are ready.
 
         The model emits one token per chunk per timestep across the batch, but
@@ -534,17 +584,31 @@ class TranscriptionModel:
         eos_id = self._tokenizer.eos_id
         num_chunks = len(seek_times)
 
+        if prelude_forcing and batch_size == 1:
+            yield from TranscriptionModel._forcing_stream(
+                self,
+                all_conditions,
+                seek_times,
+                max_gen_len,
+                use_sampling,
+                temperature,
+                cfg_coef,
+                no_eos_is_ok,
+                beam_size,
+                forbidden_tokens,
+                overlap_window,
+                anomaly_mode,
+                anomaly_config,
+                stdout_logger,
+                stderr_logger,
+            )
+            return
+
         # Chunks in a batch generate concurrently, so with batch_size > 1 the
         # previous chunk's open notes aren't known when the next one starts —
         # forcing is only possible chunk-by-chunk. transcribe() rejects that
         # combination up front (_resolve_batch_size); this guard keeps the
         # invariant for direct callers too.
-        tracker = None
-        if prelude_forcing and batch_size == 1:
-            tracker = OpenNoteTracker(
-                self._tokenizer._vocab, self._tokenizer.frame_rate
-            )
-
         def boundary(chunk_index: int) -> ChunkBoundary:
             next_seek_time = (
                 seek_times[chunk_index + 1] if chunk_index + 1 < num_chunks else None
@@ -560,23 +624,11 @@ class TranscriptionModel:
 
             # The first chunk in the batch streams live from the start.
             bnd = boundary(batch_start)
-            prompt = None
-            if tracker is not None:
-                # Feed the boundary first: it settles the tracker (e.g. a
-                # previous chunk that never emitted its tie token drops all
-                # open notes) so open_keys() is exactly the decoder's view.
-                tracker.feed(bnd)
-                if batch_start > 0:
-                    prompt = torch.tensor(
-                        [self._tokenizer.tie_section_token_ids(tracker.open_keys())],
-                        device=self._device,
-                        dtype=torch.long,
-                    )
             yield bnd
 
             for step in route_iterator(
                 self._model.generate(
-                    prompt=prompt,
+                    prompt=None,
                     conditions=batch_conditions,
                     max_gen_len=max_gen_len,
                     use_sampling=use_sampling,
@@ -598,8 +650,6 @@ class TranscriptionModel:
                     if tok == eos_id:
                         done[j] = True
                     else:
-                        if tracker is not None:
-                            tracker.feed(tok)
                         if j == active:
                             yield tok
                         else:
@@ -640,6 +690,240 @@ class TranscriptionModel:
             # decode_model_tokens all of that chunk's notes have been yielded.
             yield ProgressEvent(completed=batch_start + n, total=num_chunks)
 
+    def _forcing_stream(
+        self,
+        all_conditions: list[ConditioningAttributes],
+        seek_times: list[float],
+        max_gen_len: int,
+        use_sampling: bool,
+        temperature: float,
+        cfg_coef: float,
+        no_eos_is_ok: bool,
+        beam_size: int,
+        forbidden_tokens: torch.Tensor | None,
+        overlap_window: OverlapWindow | None,
+        anomaly_mode: AnomalyMode,
+        anomaly_config: AnomalyMonitorConfig,
+        stdout_logger: logging.Logger | None,
+        stderr_logger: logging.Logger | None,
+    ) -> Iterator[
+        int
+        | ChunkBoundary
+        | ProgressEvent
+        | OverlapDiagnosticsEvent
+        | GenerationAnomalyEvent
+    ]:
+        """Generate sequential chunks with tie/overlap teacher forcing."""
+        eos_id = self._tokenizer.eos_id
+        tracker = OpenNoteTracker(self._tokenizer._vocab, self._tokenizer.frame_rate)
+        previous_tokens: list[int] = []
+        previous_seek = 0.0
+        total = len(seek_times)
+
+        for chunk_index, (condition, seek) in enumerate(
+            zip(all_conditions, seek_times, strict=True)
+        ):
+            next_seek = seek_times[chunk_index + 1] if chunk_index + 1 < total else None
+            boundary = ChunkBoundary(seek, next_seek)
+            tracker.feed(boundary)
+
+            prompt_ids: list[int] = []
+            if chunk_index > 0:
+                prompt_ids = TranscriptionModel._forcing_prompt_ids(
+                    self,
+                    tracker.open_keys(),
+                    previous_tokens,
+                    previous_seek,
+                    seek,
+                    overlap_window,
+                    max_gen_len,
+                    chunk_index,
+                    stderr_logger,
+                )
+            prompt = (
+                torch.tensor([prompt_ids], device=self._device, dtype=torch.long)
+                if prompt_ids
+                else None
+            )
+            yield boundary
+
+            chunk_tokens: list[int] = []
+            ended = False
+            forced_tokens_remaining = len(prompt_ids)
+            monitor = GenerationAnomalyMonitor(anomaly_mode, anomaly_config)
+            for step in route_iterator(
+                self._model.generate(
+                    prompt=prompt,
+                    conditions=[condition],
+                    max_gen_len=max_gen_len,
+                    use_sampling=use_sampling,
+                    temp=temperature,
+                    top_k=0,
+                    top_p=0.0,
+                    cfg_coef=cfg_coef,
+                    early_stop_on_token=eos_id,
+                    beam_size=beam_size,
+                    forbidden_tokens=forbidden_tokens,
+                ),
+                stdout_logger,
+            ):
+                token = int(step[0])
+                if token == eos_id:
+                    ended = True
+                    break
+                tracker.feed(token)
+                chunk_tokens.append(token)
+                if forced_tokens_remaining:
+                    forced_tokens_remaining -= 1
+                else:
+                    monitor.observe(self._tokenizer._vocab[token])
+                yield token
+
+            if not ended:
+                message = (
+                    f"chunk {chunk_index} (seek={seek:.1f}s) did not emit EOS "
+                    f"within {max_gen_len} tokens"
+                )
+                if no_eos_is_ok:
+                    if stderr_logger is None:
+                        warnings.warn(message, RuntimeWarning, stacklevel=2)
+                    else:
+                        stderr_logger.warning(message)
+                else:
+                    raise RuntimeError(
+                        message + " (this is only raised under --strict-eos)"
+                    )
+
+            if anomaly_mode != "off":
+                yield GenerationAnomalyEvent(
+                    chunk_index=chunk_index,
+                    seek_time=seek,
+                    summary=monitor.finalize(ended),
+                )
+
+            if chunk_index > 0 and overlap_window is not None:
+                verification_start = seek + overlap_window.replay_seconds
+                verification_end = seek + overlap_window.overlap_seconds
+                reference = TranscriptionModel._note_events_in_range(
+                    self,
+                    previous_tokens,
+                    previous_seek,
+                    verification_start,
+                    verification_end,
+                )
+                candidate = TranscriptionModel._note_events_in_range(
+                    self,
+                    chunk_tokens,
+                    seek,
+                    verification_start,
+                    verification_end,
+                )
+                yield OverlapDiagnosticsEvent(
+                    chunk_index=chunk_index,
+                    seek_time=seek,
+                    overlap_seconds=overlap_window.overlap_seconds,
+                    replay_seconds=overlap_window.replay_seconds,
+                    verification_seconds=overlap_window.verification_seconds,
+                    match=match_note_events(reference, candidate),
+                )
+
+            previous_tokens = chunk_tokens
+            previous_seek = seek
+            yield ProgressEvent(completed=chunk_index + 1, total=total)
+
+    def _forcing_prompt_ids(
+        self,
+        open_keys: list[tuple[int, int]],
+        previous_tokens: list[int],
+        previous_seek: float,
+        seek: float,
+        overlap_window: OverlapWindow | None,
+        max_gen_len: int,
+        chunk_index: int,
+        stderr_logger: logging.Logger | None = None,
+    ) -> list[int]:
+        if overlap_window is None:
+            prompt_ids = self._tokenizer.tie_section_token_ids(open_keys)
+        else:
+            replay = TranscriptionModel._note_events_in_range(
+                self,
+                previous_tokens,
+                previous_seek,
+                seek,
+                seek + overlap_window.replay_seconds,
+            )
+            prompt_ids = self._tokenizer.overlap_prompt_token_ids(
+                open_keys, replay, seek
+            )
+
+        max_prompt = max_gen_len - 1
+        if len(prompt_ids) <= max_prompt:
+            return prompt_ids
+        tie_only = self._tokenizer.tie_section_token_ids(open_keys)
+        logger = stderr_logger or logging.getLogger("muscriptor.stderr")
+        if len(tie_only) <= max_prompt:
+            logger.warning(
+                "chunk %s (seek=%.1fs): overlap prompt has %s tokens and exceeds "
+                "the %s-token generation budget; using tie-only forcing",
+                chunk_index,
+                seek,
+                len(prompt_ids),
+                max_gen_len,
+            )
+            return tie_only
+        logger.warning(
+            "chunk %s (seek=%.1fs): tie prompt has %s tokens and exceeds the "
+            "%s-token generation budget; generating without forcing",
+            chunk_index,
+            seek,
+            len(tie_only),
+            max_gen_len,
+        )
+        return []
+
+    def _note_events_in_range(
+        self,
+        tokens: list[int],
+        chunk_seek: float,
+        start: float,
+        end: float,
+    ) -> list[NoteEvent]:
+        """Decode raw semantic events in the half-open absolute-time range."""
+        frame_rate = self._tokenizer.frame_rate
+        start_tick = round(chunk_seek * frame_rate)
+        tick = start_tick
+        program: int | None = None
+        velocity: int | None = None
+        in_prologue = True
+        events: list[NoteEvent] = []
+        for token in tokens:
+            event = self._tokenizer._vocab[token]
+            if in_prologue:
+                if event.type == "tie":
+                    in_prologue = False
+                elif event.type == "program":
+                    program = event.value
+                elif event.type == "shift":
+                    return []
+                continue
+            if event.type == "shift" and event.value > 0:
+                tick = start_tick + event.value
+            elif event.type == "program":
+                program = event.value
+            elif event.type == "velocity":
+                velocity = event.value
+            elif event.type == "drum":
+                time = tick / frame_rate
+                if start <= time < end:
+                    events.append(NoteEvent(True, DRUM_PROGRAM, time, 1, event.value))
+            elif event.type == "pitch" and program is not None and velocity is not None:
+                time = tick / frame_rate
+                if start <= time < end:
+                    events.append(
+                        NoteEvent(False, program, time, velocity, event.value)
+                    )
+        return events
+
     # ------------------------------------------------------------------
     def transcribe_to_midi(
         self,
@@ -652,6 +936,7 @@ class TranscriptionModel:
         no_eos_is_ok: bool = True,
         beam_size: int = 1,
         prelude_forcing: bool = True,
+        anomaly_mode: AnomalyMode = "diagnostics",
         detect_tempo: TempoDetection = "best-effort",
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
@@ -672,6 +957,7 @@ class TranscriptionModel:
             no_eos_is_ok=no_eos_is_ok,
             beam_size=beam_size,
             prelude_forcing=prelude_forcing,
+            anomaly_mode=anomaly_mode,
             stdout_logger=stdout_logger,
             stderr_logger=stderr_logger,
         )
@@ -707,7 +993,13 @@ class TranscriptionModel:
 
     def events_to_midi_bytes(
         self,
-        events: Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent],
+        events: Iterator[
+            NoteStartEvent
+            | NoteEndEvent
+            | ProgressEvent
+            | OverlapDiagnosticsEvent
+            | GenerationAnomalyEvent
+        ],
         beat_grid: BeatGrid | None = None,
     ) -> bytes:
         """Reassemble Notes from a NoteStart/NoteEnd stream and serialize MIDI.
@@ -719,7 +1011,10 @@ class TranscriptionModel:
         open_notes: dict[int, Note] = {}
         program_names: dict[int, str] = {}
         for ev in events:
-            if isinstance(ev, ProgressEvent):
+            if isinstance(
+                ev,
+                (ProgressEvent, OverlapDiagnosticsEvent, GenerationAnomalyEvent),
+            ):
                 continue
             if isinstance(ev, NoteStartEvent):
                 is_drum = ev.instrument == "drums"

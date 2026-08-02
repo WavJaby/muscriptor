@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from muscriptor.tokenizer.notes import (
     DRUM_PROGRAM,
     SPECIAL_TOKENS,
+    NoteEvent,
     build_event_vocab,
 )
 
@@ -190,8 +191,7 @@ def resolve_instrument_names(tokens: Iterable[str]) -> list[str]:
             resolved.append(hits[0])
         elif hits:
             raise ValueError(
-                f"ambiguous instrument name {token!r}: "
-                f"matches {', '.join(hits)}"
+                f"ambiguous instrument name {token!r}: matches {', '.join(hits)}"
             )
         else:
             # Compare against each name AND its underscore-separated words,
@@ -204,11 +204,7 @@ def resolve_instrument_names(tokens: Iterable[str]) -> list[str]:
 
             ranked = sorted(MT3_FULL_PLUS_GROUP_NAMES, key=closeness, reverse=True)
             suggestions = [n for n in ranked[:3] if closeness(n) >= 0.6]
-            hint = (
-                f" — did you mean {', '.join(suggestions)}?"
-                if suggestions
-                else ""
-            )
+            hint = f" — did you mean {', '.join(suggestions)}?" if suggestions else ""
             raise ValueError(f"unknown instrument name {token!r}{hint}")
     return resolved
 
@@ -244,13 +240,59 @@ class MT3Tokenizer:
         tie section to the notes actually sustained from the previous chunk.
         """
         tokens: list[int] = []
+        sorted_open_keys = sorted(open_note_keys)
         program_state: int | None = None
-        for program, pitch in sorted(open_note_keys):
+        for program, pitch in sorted_open_keys:
             if program != program_state:
                 tokens.append(self._token_index[("program", program)])
                 program_state = program
             tokens.append(self._token_index[("pitch", pitch)])
         tokens.append(self._token_index[("tie", 0)])
+        return tokens
+
+    def overlap_prompt_token_ids(
+        self,
+        open_note_keys: Iterable[tuple[int, int]],
+        note_events: Iterable[NoteEvent],
+        seek_time: float,
+    ) -> list[int]:
+        """Encode the tie prologue and canonical replay prefix."""
+        open_keys = sorted(open_note_keys)
+        tokens = self.tie_section_token_ids(open_keys)
+        start_tick = round(seek_time * self.frame_rate)
+        tick_state = start_tick
+        program_state = open_keys[-1][0] if open_keys else None
+        velocity_state: int | None = None
+        ordered = sorted(
+            note_events,
+            key=lambda event: (
+                round(event.time * self.frame_rate),
+                event.is_drum,
+                event.program,
+                event.velocity,
+                event.pitch,
+            ),
+        )
+        for event in ordered:
+            if event.is_drum and event.velocity == 0:
+                continue
+            event_tick = round(event.time * self.frame_rate)
+            if event_tick > tick_state:
+                tokens.append(self._token_index[("shift", event_tick - start_tick)])
+                tick_state = event_tick
+            if event.is_drum:
+                if velocity_state != 1:
+                    tokens.append(self._token_index[("velocity", 1)])
+                    velocity_state = 1
+                tokens.append(self._token_index[("drum", event.pitch)])
+                continue
+            if event.program != program_state:
+                tokens.append(self._token_index[("program", event.program)])
+                program_state = event.program
+            if event.velocity != velocity_state:
+                tokens.append(self._token_index[("velocity", event.velocity)])
+                velocity_state = event.velocity
+            tokens.append(self._token_index[("pitch", event.pitch)])
         return tokens
 
     def forbidden_token_ids(self, instruments: Iterable[str]) -> list[int]:

@@ -175,6 +175,7 @@ class TranscriptionModel:
             no_eos_is_ok: bool = True,
             beam_size: int = 1,
             prelude_forcing: bool = True,
+            anomaly_mode: Literal["off", "diagnostics", "recovery"] = "diagnostics",
         ) -> Generator[NoteStartEvent | NoteEndEvent | ProgressEvent, None, None]:
         """Transcribe audio into a stream of note events.
 
@@ -220,6 +221,13 @@ class TranscriptionModel:
                 generated strictly in order, so it only works with
                 batch_size=1 (the default); set prelude_forcing=False
                 explicitly to use larger batches.
+            anomaly_mode: `diagnostics` (default) computes rolling issue-1
+                repetition and musical-time-stall metrics without changing
+                generated tokens. `off` performs no monitor work. `recovery`
+                can request recovery in monitor summaries but candidate
+                regeneration is not connected yet; CLI/server therefore expose
+                only `off` and `diagnostics`. Forced overlap prompt tokens do
+                not enter monitor counts or rolling windows.
 
         Returns:
             Generator of NoteStartEvent, NoteEndEvent and ProgressEvent
@@ -244,6 +252,7 @@ class TranscriptionModel:
             no_eos_is_ok: bool = True,
             beam_size: int = 1,
             prelude_forcing: bool = True,
+            anomaly_mode: Literal["off", "diagnostics", "recovery"] = "diagnostics",
         ) -> bytes:
         """Same as `transcribe`, but returns a MIDI file as bytes instead
         of a generator of events. Useful when you want to save the MIDI
