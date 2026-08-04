@@ -210,13 +210,14 @@ def resolve_overlap_window(
     base: OverlapWindow,
     *,
     target_evidence: int = 4,
-    minimum_replay_seconds: float = 0.2,
-    step_seconds: float = 0.2,
+    maximum_verification_seconds: float = 0.8,
+    step_seconds: float = 0.1,
 ) -> OverlapWindow:
-    """Extend verification backward until reference evidence is sufficient."""
-    replay = base.replay_seconds
+    """Extend verification backward without reducing replay history."""
+    verification = base.verification_seconds
     while True:
-        verification_start = seek + replay
+        extension = verification - base.verification_seconds
+        verification_start = seek + base.replay_seconds - extension
         verification_end = seek + base.overlap_seconds
         events = note_events_in_range(
             model,
@@ -238,14 +239,12 @@ def resolve_overlap_window(
             verification_end,
         )
         evidence = len(events) + len(open_start) + len(open_end)
-        if evidence >= target_evidence or replay <= minimum_replay_seconds:
+        if evidence >= target_evidence or verification >= maximum_verification_seconds:
             return OverlapWindow(
-                overlap_seconds=base.overlap_seconds,
-                replay_seconds=replay,
-                verification_seconds=base.overlap_seconds - replay,
-                strategy=base.strategy,
+                replay_seconds=base.replay_seconds,
+                verification_seconds=verification,
             )
-        replay = max(minimum_replay_seconds, replay - step_seconds)
+        verification = min(maximum_verification_seconds, verification + step_seconds)
 
 
 def canonicalize_tokens(

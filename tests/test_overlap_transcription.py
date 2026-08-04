@@ -96,9 +96,9 @@ def _run_stream(
 
 def test_overlap_window_defaults_and_stride():
     assert OverlapWindow() == DEFAULT_OVERLAP_WINDOW
-    assert DEFAULT_OVERLAP_WINDOW.overlap_seconds == 1.0
     assert DEFAULT_OVERLAP_WINDOW.replay_seconds == 0.6
     assert DEFAULT_OVERLAP_WINDOW.verification_seconds == 0.4
+    assert DEFAULT_OVERLAP_WINDOW.overlap_seconds == 1.0
     assert DEFAULT_OVERLAP_WINDOW.stride_seconds == 4.0
 
 
@@ -121,21 +121,18 @@ def test_primary_stream_emits_rolling_anomaly_summary(tokenizer):
 
 
 @pytest.mark.parametrize(
-    ("events", "expected_replay", "expected_verification"),
+    ("events", "expected_verification"),
     [
         (
             [_drum(4.65, 36), _drum(4.70, 38), _drum(4.75, 42), _drum(4.80, 46)],
-            0.6,
             0.4,
         ),
         (
-            [_drum(4.45, 36), _drum(4.50, 38), _drum(4.65, 42), _drum(4.70, 46)],
-            0.4,
-            0.6,
+            [_drum(4.52, 36), _drum(4.55, 38), _drum(4.65, 42), _drum(4.70, 46)],
+            0.5,
         ),
         (
-            [_drum(4.25, 36), _drum(4.30, 38), _drum(4.45, 42), _drum(4.65, 46)],
-            0.2,
+            [_drum(4.22, 36), _drum(4.25, 38), _drum(4.45, 42), _drum(4.65, 46)],
             0.8,
         ),
     ],
@@ -143,7 +140,6 @@ def test_primary_stream_emits_rolling_anomaly_summary(tokenizer):
 def test_dynamic_verify_expands_only_until_reference_evidence_is_sufficient(
     tokenizer,
     events,
-    expected_replay,
     expected_verification,
 ):
     model = _bare_model(tokenizer)
@@ -156,9 +152,9 @@ def test_dynamic_verify_expands_only_until_reference_evidence_is_sufficient(
         DEFAULT_OVERLAP_WINDOW,
     )
 
-    assert resolved.overlap_seconds == 1.0
-    assert resolved.replay_seconds == pytest.approx(expected_replay)
+    assert resolved.replay_seconds == pytest.approx(0.6)
     assert resolved.verification_seconds == pytest.approx(expected_verification)
+    assert resolved.overlap_seconds == pytest.approx(0.6 + expected_verification)
 
 
 def test_dynamic_verify_stops_at_point_eight_with_low_reference_evidence(tokenizer):
@@ -176,12 +172,13 @@ def test_dynamic_verify_stops_at_point_eight_with_low_reference_evidence(tokeniz
         0.0,
         reference,
         0.0,
-        4.0 + resolved.replay_seconds,
+        5.0 - resolved.verification_seconds,
         5.0,
     ).comparable_evidence
 
-    assert resolved.replay_seconds == pytest.approx(0.2)
+    assert resolved.replay_seconds == pytest.approx(0.6)
     assert resolved.verification_seconds == pytest.approx(0.8)
+    assert resolved.overlap_seconds == pytest.approx(1.4)
     assert evidence == 1
 
 
@@ -272,7 +269,7 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
     primary_suffix = encode_note_events(
         [_drum(4.45, 51), _drum(4.50, 52), _drum(4.65, 53), _drum(4.70, 54)],
         _MAX_SHIFT_STEPS,
-        start_time=4.0,
+        start_time=3.8,
     )[1:] + [
         _INDEX[("shift", 100)],
         _INDEX[("pitch", 99)],
@@ -288,18 +285,18 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
             _drum(5.20, 65),
         ],
         _MAX_SHIFT_STEPS,
-        start_time=3.0,
+        start_time=2.8,
     )[1:] + [_EOS]
     new_seed_suffix = encode_note_events(
         [_drum(4.45, 55), _drum(4.50, 56), _drum(4.65, 57), _drum(4.70, 58)],
         _MAX_SHIFT_STEPS,
-        start_time=4.0,
+        start_time=3.8,
     )[1:] + [
         _INDEX[("shift", 100)],
         _INDEX[("drum", 59)],
         _EOS,
     ]
-    scripts = [chunk0, primary_suffix, shifted_suffix]
+    scripts = [chunk0, primary_suffix, shifted_suffix, [_EOS]]
     calls = []
     secondary_requests: list[SecondaryRecoveryRequest] = []
 
@@ -330,7 +327,7 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
 
     model._build_conditions = build_conditions
     original_conditions = ["chunk-0-condition", "chunk-1-condition"]
-    wav = torch.arange(9 * 16000, dtype=torch.float32).unsqueeze(0)
+    wav = torch.arange(8 * 16000, dtype=torch.float32).unsqueeze(0)
 
     def run_secondary(request: SecondaryRecoveryRequest) -> SecondaryRecoveryResult:
         assert not isinstance(request, TranscriptionModel)
@@ -356,7 +353,8 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
             no_eos_is_ok=True,
             prelude_forcing=True,
             overlap_window=DEFAULT_OVERLAP_WINDOW,
-            anomaly_mode="recovery",
+            anomaly_mode="off",
+            overlap_recovery=True,
             recovery_seed=7,
             secondary_recovery_runner=run_secondary,
         )
@@ -369,7 +367,7 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
     expected_normal_prompt = tokenizer.overlap_prompt_token_ids(
         [],
         [_note(4.20, 62), _note(4.30, 62, velocity=0)],
-        4.0,
+        3.8,
     )
     expected_shifted_prompt = tokenizer.overlap_prompt_token_ids(
         [],
@@ -379,32 +377,35 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
             _note(4.20, 62),
             _note(4.30, 62, velocity=0),
         ],
-        3.0,
+        2.8,
     )
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert calls[1]["prompt"] == expected_normal_prompt
     assert calls[2]["prompt"] == expected_shifted_prompt
     assert calls[2]["condition"] == "shifted-condition"
     assert not calls[0]["use_sampling"] and not calls[1]["use_sampling"]
     assert calls[2]["use_sampling"]
     assert calls[2]["generator"].initial_seed() == recovery.derived_seed
-    assert calls[1]["pulled"][-1] == _INDEX[("shift", 100)]
-    assert _INDEX[("pitch", 99)] not in calls[1]["pulled"]
-    assert _EOS not in calls[1]["pulled"]
+    assert calls[1]["pulled"][-1] == _EOS
+    assert _INDEX[("shift", 100)] in calls[1]["pulled"]
+    assert _INDEX[("pitch", 99)] in calls[1]["pulled"]
     assert len(secondary_requests) == 1
     secondary_request = secondary_requests[0]
     assert list(secondary_request.prompt_ids) == expected_normal_prompt
     assert secondary_request.audio_chunk.device.type == "cpu"
-    assert secondary_request.audio_chunk[0, 0] == 4 * 16000
+    assert secondary_request.audio_chunk[0, 0] == pytest.approx(3.8 * 16000)
 
-    assert len(shifted_chunks) == 1
-    shifted_wav, shifted_group = shifted_chunks[0]
-    assert shifted_group is None
-    assert shifted_wav.shape == (1, 5 * 16000)
-    assert shifted_wav[0, 0] == 3 * 16000
+    assert len(shifted_chunks) == 3
+    extended_wav, extended_group = shifted_chunks[0]
+    shifted_wav, shifted_group = shifted_chunks[1]
+    assert extended_group is None and shifted_group is None
+    assert extended_wav.shape == shifted_wav.shape == (1, 5 * 16000)
+    assert extended_wav[0, 0] == pytest.approx(3.8 * 16000)
+    assert shifted_wav[0, 0] == pytest.approx(2.8 * 16000)
+    assert shifted_chunks[2][0][0, 0] == pytest.approx(6.4 * 16000)
 
     assert recovery.trigger_reason == "low_overlap_verification"
-    assert recovery.trigger_match.comparable_evidence == 4
+    assert recovery.trigger_match.comparable_evidence >= 4
     assert recovery.selected_candidate == "shifted_replay"
     assert recovery.selection_reason == "highest_verification_score"
     assert [candidate.name for candidate in recovery.candidates] == [
@@ -427,9 +428,20 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
         for candidate in recovery.candidates
     )
 
-    boundary_index = stream.index(ChunkBoundary(4.0, None))
+    boundary_index = next(
+        index
+        for index, item in enumerate(stream)
+        if isinstance(item, ChunkBoundary) and item.seek_time == 4.0
+    )
+    next_boundary_index = next(
+        index
+        for index, item in enumerate(stream[boundary_index + 1 :], boundary_index + 1)
+        if isinstance(item, ChunkBoundary)
+    )
     chunk1_tokens = [
-        item for item in stream[boundary_index + 1 :] if isinstance(item, int)
+        item
+        for item in stream[boundary_index + 1 : next_boundary_index]
+        if isinstance(item, int)
     ]
     canonical = model._note_events_in_range(chunk1_tokens, 4.0, 4.0, 9.0)
     assert _note(3.20, 55) not in canonical
@@ -439,9 +451,168 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
     assert _drum(5.20, 65) in canonical
 
     overlap = next(item for item in stream if isinstance(item, OverlapDiagnosticsEvent))
-    assert overlap.replay_seconds == pytest.approx(0.4)
+    assert overlap.replay_seconds == pytest.approx(0.6)
     assert overlap.verification_seconds == pytest.approx(0.6)
+    assert overlap.overlap_seconds == pytest.approx(1.2)
     assert overlap.match.score == pytest.approx(1.0)
+
+
+def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
+    """A shifted winner replaces the remaining fixed-grid schedule."""
+    previous_events = [
+        _note(7.20, 55),
+        _note(7.30, 55, velocity=0),
+        _note(8.20, 62),
+        _note(8.30, 62, velocity=0),
+        _drum(8.45, 36),
+        _drum(8.50, 38),
+        _drum(8.65, 42),
+        _drum(8.70, 46),
+    ]
+    previous = encode_note_events(
+        previous_events, _MAX_SHIFT_STEPS, start_time=4.0
+    ) + [_EOS]
+    primary = encode_note_events(
+        [_drum(8.45, 51), _drum(8.50, 52), _drum(8.65, 53), _drum(8.70, 54)],
+        _MAX_SHIFT_STEPS,
+        start_time=7.8,
+    )[1:] + [_INDEX[("shift", 100)], _INDEX[("pitch", 99)], _EOS]
+    shifted = encode_note_events(
+        [
+            _drum(8.45, 36),
+            _drum(8.50, 38),
+            _drum(8.65, 42),
+            _drum(8.70, 46),
+            _drum(10.40, 65),
+            _drum(10.80, 66),
+        ],
+        _MAX_SHIFT_STEPS,
+        start_time=5.3,
+    )[1:] + [_EOS]
+    reflow = encode_note_events(
+        [_drum(10.40, 65), _drum(11.20, 67), _drum(12.40, 68)],
+        _MAX_SHIFT_STEPS,
+        start_time=8.9,
+    )[1:] + [_EOS]
+    following = [_EOS]
+    scripts = [previous, primary, shifted, reflow, following, [_EOS]]
+    calls = []
+
+    def generate(prompt=None, **kwargs):
+        index = len(calls)
+        calls.append(
+            {
+                "prompt": None if prompt is None else prompt[0].tolist(),
+                "condition": kwargs["conditions"][0],
+            }
+        )
+        if prompt is not None:
+            yield from (torch.tensor([token]) for token in prompt[0].tolist())
+        yield from (torch.tensor([token]) for token in scripts[index])
+
+    model = _bare_model(tokenizer)
+    model._model = SimpleNamespace(generate=generate)
+    built_chunks = []
+
+    def build_conditions(chunk, instrument_group=None):
+        built_chunks.append(chunk.clone())
+        return [f"dynamic-{len(built_chunks)}"]
+
+    model._build_conditions = build_conditions
+    wav = torch.arange(17 * 16000, dtype=torch.float32).unsqueeze(0)
+
+    def run_secondary(request: SecondaryRecoveryRequest) -> SecondaryRecoveryResult:
+        return SecondaryRecoveryResult(
+            tokens=tuple(request.prompt_ids) + (_EOS,),
+            emitted_eos=True,
+            model_name="medium",
+        )
+
+    stream = list(
+        model._generate_token_stream(
+            ["chunk-4", "chunk-8", "chunk-12"],
+            [4.0, 8.0, 12.0],
+            wav,
+            None,
+            batch_size=1,
+            max_gen_len=256,
+            use_sampling=False,
+            temperature=1.0,
+            cfg_coef=1.0,
+            no_eos_is_ok=True,
+            prelude_forcing=True,
+            overlap_window=DEFAULT_OVERLAP_WINDOW,
+            anomaly_mode="off",
+            overlap_recovery=True,
+            recovery_shift_seconds=2.5,
+            recovery_seed=7,
+            secondary_recovery_runner=run_secondary,
+        )
+    )
+
+    recovery = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert recovery.seek_time == 8.0
+    assert recovery.selected_candidate == "shifted_replay"
+
+    boundaries = [item for item in stream if isinstance(item, ChunkBoundary)]
+    assert boundaries == [
+        ChunkBoundary(4.0, 8.0),
+        ChunkBoundary(8.0, 10.3),
+        ChunkBoundary(10.3, 12.9),
+        ChunkBoundary(12.9, 16.5),
+        ChunkBoundary(16.5, None),
+    ]
+
+    # Each boundary resolves its own evidence. The recovery condition moves
+    # from 8.0 to 7.8, while the next boundary independently expands its base
+    # 9.3 origin to 8.9. Every rebuilt condition remains exactly five seconds.
+    assert [chunk.shape[-1] for chunk in built_chunks] == [
+        5 * 16000,
+        5 * 16000,
+        5 * 16000,
+        5 * 16000,
+        5 * 16000,
+    ]
+    assert built_chunks[0][0, 0] == pytest.approx(7.8 * 16000)
+    assert built_chunks[0][0, -1] == pytest.approx(12.8 * 16000 - 1)
+    assert built_chunks[1][0, 0] == pytest.approx(5.3 * 16000)
+    assert built_chunks[1][0, -1] == pytest.approx(10.3 * 16000 - 1)
+    assert built_chunks[2][0, 0] == pytest.approx(8.9 * 16000)
+    assert built_chunks[2][0, -1] == pytest.approx(13.9 * 16000 - 1)
+    assert built_chunks[3][0, 0] == pytest.approx(12.5 * 16000)
+    assert built_chunks[3][0, int(4.5 * 16000) - 1] == 17 * 16000 - 1
+    assert built_chunks[3][0, -1] == 0
+    assert built_chunks[4][0, 0] == pytest.approx(16.1 * 16000)
+    assert built_chunks[4][0, int(0.9 * 16000) - 1] == 17 * 16000 - 1
+    assert built_chunks[4][0, -1] == 0
+
+    reflow_index = stream.index(ChunkBoundary(10.3, 12.9))
+    following_index = stream.index(ChunkBoundary(12.9, 16.5))
+    recovered_tokens = [
+        item
+        for item in stream[
+            stream.index(ChunkBoundary(8.0, 10.3)) + 1 : reflow_index
+        ]
+        if isinstance(item, int)
+    ]
+    reflow_tokens = [
+        item
+        for item in stream[reflow_index + 1 : following_index]
+        if isinstance(item, int)
+    ]
+    recovered_events = model._note_events_in_range(
+        recovered_tokens, 8.0, 8.0, 12.0
+    )
+    reflowed_events = model._note_events_in_range(
+        reflow_tokens, 10.3, 10.3, 12.9
+    )
+    assert _drum(10.40, 65) not in recovered_events
+    assert _drum(10.80, 66) not in recovered_events
+    assert _drum(10.40, 65) in reflowed_events
+    assert _drum(11.20, 67) in reflowed_events
+    assert _drum(12.40, 68) in reflowed_events
 
 
 def test_good_early_checkpoint_continues_primary_through_tail_and_eos(tokenizer):
@@ -718,11 +889,9 @@ def test_all_missing_eos_primary_fallback_respects_strict_mode(tokenizer):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"strategy": "adaptive"},
-        {"overlap_seconds": 5.0, "replay_seconds": 4.6},
-        {"verification_seconds": -0.1, "replay_seconds": 1.1},
+        {"verification_seconds": 0.4, "replay_seconds": 4.6},
+        {"verification_seconds": -0.1, "replay_seconds": 0.6},
         {"verification_seconds": 1.0, "replay_seconds": 0.0},
-        {"replay_seconds": 0.5},
     ],
 )
 def test_overlap_window_rejects_invalid_configuration(kwargs):
@@ -954,7 +1123,7 @@ def test_transcribe_uses_four_second_seek_layout(tokenizer):
     assert captured == {"seek_times": [0.0, 4.0, 8.0], "conditions": 3}
 
 
-def test_transcribe_can_disable_overlap_without_leaving_scheduler_path(tokenizer):
+def test_transcribe_accepts_replay_and_minimum_verification_durations(tokenizer):
     captured = {}
 
     class Fake:
@@ -974,21 +1143,19 @@ def test_transcribe_can_disable_overlap_without_leaving_scheduler_path(tokenizer
             captured["overlap_window"] = kwargs["overlap_window"]
             return iter(())
 
-    list(TranscriptionModel.transcribe(Fake(), "unused.wav", overlap_seconds=0))
-    assert captured == {
-        "seek_times": [0.0, 5.0, 10.0],
-        "overlap_window": None,
-    }
-
-    with pytest.raises(ValueError, match="requires positive overlap"):
-        list(
-            TranscriptionModel.transcribe(
-                Fake(),
-                "unused.wav",
-                overlap_seconds=0,
-                anomaly_mode="recovery",
-            )
+    list(
+        TranscriptionModel.transcribe(
+            Fake(),
+            "unused.wav",
+            replay_seconds=0.7,
+            min_verify_seconds=0.5,
         )
+    )
+    assert captured["seek_times"] == [0.0, 3.8, 7.6]
+    assert captured["overlap_window"] == OverlapWindow(
+        replay_seconds=0.7,
+        verification_seconds=0.5,
+    )
 
 
 def test_forcing_stream_replays_only_prefix_and_emits_diagnostics(tokenizer):

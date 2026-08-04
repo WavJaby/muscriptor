@@ -1,4 +1,4 @@
-"""Fixed-window overlap configuration and diagnostics."""
+"""Adaptive overlap configuration and diagnostics."""
 
 from __future__ import annotations
 
@@ -9,30 +9,22 @@ from muscriptor.tokenizer.notes import NoteEvent
 
 @dataclass(frozen=True)
 class OverlapWindow:
-    """Resolved overlap split for sequential five-second windows."""
+    """Resolved replay and verification spans for one chunk boundary."""
 
-    overlap_seconds: float = 1.0
     replay_seconds: float = 0.6
     verification_seconds: float = 0.4
-    strategy: str = "fixed"
 
     def __post_init__(self) -> None:
-        if self.strategy != "fixed":
-            raise ValueError("only the fixed overlap strategy is supported")
-        if not 0 <= self.verification_seconds < self.overlap_seconds < 5:
+        if self.replay_seconds <= 0 or self.verification_seconds <= 0:
             raise ValueError(
-                "overlap window must satisfy "
-                "0 <= verification_seconds < overlap_seconds < 5"
+                "replay_seconds and verification_seconds must be positive"
             )
-        expected_replay = self.overlap_seconds - self.verification_seconds
-        if (
-            self.replay_seconds <= 0
-            or abs(self.replay_seconds - expected_replay) > 1e-9
-        ):
-            raise ValueError(
-                "replay_seconds must be positive and equal "
-                "overlap_seconds - verification_seconds"
-            )
+        if self.overlap_seconds >= 5:
+            raise ValueError("replay plus verification must be less than 5 seconds")
+
+    @property
+    def overlap_seconds(self) -> float:
+        return self.replay_seconds + self.verification_seconds
 
     @property
     def stride_seconds(self) -> float:
@@ -66,6 +58,7 @@ class OverlapDiagnosticsEvent:
 
     chunk_index: int
     seek_time: float
+    condition_origin: float
     overlap_seconds: float
     replay_seconds: float
     verification_seconds: float

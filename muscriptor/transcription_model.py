@@ -196,10 +196,14 @@ class TranscriptionModel:
         stderr_logger: logging.Logger | None = None,
         _overlap_window: OverlapWindow | None = None,
         anomaly_mode: AnomalyMode = "off",
+        overlap_recovery: bool = False,
+        _recovery_shift_seconds: float = 1.0,
+        _secondary_recovery_shifted: bool = False,
         recovery_seed: int = 0,
         recovery_model_loader: Callable[[], "TranscriptionModel"] | None = None,
         secondary_recovery_runner: SecondaryRecoveryRunner | None = None,
-        overlap_seconds: float = 1.0,
+        replay_seconds: float = 0.6,
+        min_verify_seconds: float = 0.4,
         _anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
     ) -> Iterator[
         NoteStartEvent
@@ -243,26 +247,43 @@ class TranscriptionModel:
         batch_size = self._resolve_batch_size(batch_size, prelude_forcing)
         if recovery_seed < 0:
             raise ValueError("recovery_seed must be non-negative")
-        if not 0 <= overlap_seconds < _SEGMENT_DURATION:
-            raise ValueError("overlap_seconds must be in [0, 5)")
-        if anomaly_mode == "recovery" and overlap_seconds == 0:
-            raise ValueError("recovery requires positive overlap_seconds")
-        if anomaly_mode == "recovery" and (not prelude_forcing or beam_size != 1):
+        if not 0 <= _recovery_shift_seconds < _SEGMENT_DURATION:
+            raise ValueError("recovery shift must be in [0, 5)")
+        if replay_seconds < 0 or min_verify_seconds < 0:
+            raise ValueError("replay and minimum verification must be non-negative")
+        base_overlap_seconds = replay_seconds + min_verify_seconds
+        maximum_verify_seconds = max(min_verify_seconds, 0.8)
+        if replay_seconds + maximum_verify_seconds >= _SEGMENT_DURATION:
+            raise ValueError("replay plus minimum verification must be less than 5")
+        if _recovery_shift_seconds + base_overlap_seconds > _SEGMENT_DURATION:
+            raise ValueError(
+                "recovery shift plus base overlap must not exceed the "
+                "five-second "
+                "audio condition"
+            )
+        if (anomaly_mode == "recovery" or overlap_recovery) and (
+            replay_seconds == 0 or min_verify_seconds == 0
+        ):
+            raise ValueError("recovery requires positive replay and verification")
+        if (anomaly_mode == "recovery" or overlap_recovery) and (
+            not prelude_forcing or beam_size != 1
+        ):
             raise ValueError(
                 "recovery requires prelude_forcing=True, batch_size=1, and beam_size=1"
             )
-        if not prelude_forcing or overlap_seconds == 0:
+        if not prelude_forcing or base_overlap_seconds == 0:
             overlap_window = None
         elif _overlap_window is not None:
             overlap_window = _overlap_window
-        elif overlap_seconds == DEFAULT_OVERLAP_WINDOW.overlap_seconds:
+        elif (
+            replay_seconds == DEFAULT_OVERLAP_WINDOW.replay_seconds
+            and min_verify_seconds == DEFAULT_OVERLAP_WINDOW.verification_seconds
+        ):
             overlap_window = DEFAULT_OVERLAP_WINDOW
         else:
-            verification_seconds = overlap_seconds * 0.4
             overlap_window = OverlapWindow(
-                overlap_seconds=overlap_seconds,
-                replay_seconds=overlap_seconds - verification_seconds,
-                verification_seconds=verification_seconds,
+                replay_seconds=replay_seconds,
+                verification_seconds=min_verify_seconds,
             )
 
         # Exact names only here — the CLI resolves abbreviations before
@@ -350,6 +371,9 @@ class TranscriptionModel:
                 forbidden_tokens,
                 overlap_window=overlap_window,
                 anomaly_mode=anomaly_mode,
+                overlap_recovery=overlap_recovery,
+                recovery_shift_seconds=_recovery_shift_seconds,
+                secondary_recovery_shifted=_secondary_recovery_shifted,
                 anomaly_config=_anomaly_config,
                 recovery_seed=recovery_seed,
                 recovery_model_loader=recovery_model_loader,
@@ -412,6 +436,9 @@ class TranscriptionModel:
         forbidden_tokens: torch.Tensor | None = None,
         overlap_window: OverlapWindow | None = None,
         anomaly_mode: AnomalyMode = "off",
+        overlap_recovery: bool = False,
+        recovery_shift_seconds: float = 1.0,
+        secondary_recovery_shifted: bool = False,
         anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
         recovery_seed: int = 0,
         recovery_model_loader: Callable[[], "TranscriptionModel"] | None = None,
@@ -462,6 +489,9 @@ class TranscriptionModel:
                 forbidden_tokens,
                 overlap_window,
                 anomaly_mode,
+                overlap_recovery,
+                recovery_shift_seconds,
+                secondary_recovery_shifted,
                 anomaly_config,
                 recovery_seed,
                 recovery_model_loader,

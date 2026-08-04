@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -69,7 +70,7 @@ class SecondaryRecoveryResult:
 
 
 SecondaryRecoveryRunner = Callable[
-    [SecondaryRecoveryRequest], SecondaryRecoveryResult
+    [SecondaryRecoveryRequest], SecondaryRecoveryResult | None
 ]
 
 
@@ -89,9 +90,7 @@ def run_secondary_recovery_candidate(
         raise ValueError("secondary recovery tokenizer is incompatible with primary")
     chunk = request.audio_chunk.to(model._device)
     condition = model._build_conditions(chunk, request.instrument_group)[0]
-    prompt = torch.tensor(
-        [request.prompt_ids], device=model._device, dtype=torch.long
-    )
+    prompt = torch.tensor([request.prompt_ids], device=model._device, dtype=torch.long)
     forbidden_tokens = (
         torch.tensor(
             request.forbidden_token_ids,
@@ -147,6 +146,9 @@ def forcing_stream(
     forbidden_tokens: torch.Tensor | None,
     overlap_window: OverlapWindow | None,
     anomaly_mode: AnomalyMode,
+    overlap_recovery: bool,
+    recovery_shift_seconds: float,
+    secondary_recovery_shifted: bool,
     anomaly_config: AnomalyMonitorConfig,
     recovery_seed: int,
     recovery_model_loader: Callable[[], TranscriptionModel] | None,
@@ -162,18 +164,34 @@ def forcing_stream(
     | RecoveryDiagnosticsEvent
 ]:
     """Generate sequential chunks with tie/overlap teacher forcing."""
+    recovery_enabled = anomaly_mode == "recovery" or overlap_recovery
     eos_id = self._tokenizer.eos_id
     tracker = OpenNoteTracker(self._tokenizer._vocab, self._tokenizer.frame_rate)
     previous_tokens: list[int] = []
     previous_seek = 0.0
     secondary_model: TranscriptionModel | None = None
     total = len(seek_times)
-    for chunk_index, (condition, seek) in enumerate(
-        zip(all_conditions, seek_times, strict=True)
-    ):
-        next_seek = seek_times[chunk_index + 1] if chunk_index + 1 < total else None
-        boundary = ChunkBoundary(seek, next_seek)
-        tracker.feed(boundary)
+    audio_duration = wav.shape[-1] / _SAMPLE_RATE
+    stride = seek_times[1] - seek_times[0] if total > 1 else _SEGMENT_DURATION
+    # condition_origin and ownership_start normally coincide. A reflow chunk is
+    # the sole exception: its condition starts one overlap before ownership.
+    schedule: list[tuple[ConditioningAttributes | None, float, float]] = [
+        (condition, seek, seek)
+        for condition, seek in zip(all_conditions, seek_times, strict=True)
+    ]
+    chunk_index = 0
+    progress_completed = 0
+    while chunk_index < len(schedule):
+        condition, condition_origin, ownership_start = schedule[chunk_index]
+        selected_reference_tokens: list[int] | None = None
+        selected_reference_origin: float | None = None
+        selected_reference_end: float | None = None
+        next_seek = (
+            schedule[chunk_index + 1][2]
+            if chunk_index + 1 < len(schedule)
+            else None
+        )
+        boundary = ChunkBoundary(ownership_start, next_seek)
 
         resolved_window = overlap_window
         if chunk_index > 0 and overlap_window is not None:
@@ -181,9 +199,38 @@ def forcing_stream(
                 self,
                 previous_tokens,
                 previous_seek,
-                seek,
+                condition_origin,
                 overlap_window,
             )
+            extension = (
+                resolved_window.verification_seconds
+                - overlap_window.verification_seconds
+            )
+            desired_origin = max(0.0, condition_origin - extension)
+            if abs(desired_origin - condition_origin) > 1e-9:
+                condition_origin = desired_origin
+                condition = None
+                replacement: list[
+                    tuple[ConditioningAttributes | None, float, float]
+                ] = []
+                owner = condition_origin + stride
+                while owner < audio_duration:
+                    replacement.append((None, owner, owner))
+                    owner += stride
+                schedule[chunk_index + 1 :] = replacement
+                next_seek = replacement[0][2] if replacement else None
+                boundary = ChunkBoundary(ownership_start, next_seek)
+
+        tracker.feed(boundary)
+
+        seek = condition_origin
+        if condition is None:
+            segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
+            start = round(condition_origin * _SAMPLE_RATE)
+            chunk = wav[:, start : start + segment_samples]
+            if chunk.shape[-1] < segment_samples:
+                chunk = F.pad(chunk, (0, segment_samples - chunk.shape[-1]))
+            condition = self._build_conditions(chunk, instrument_group)[0]
 
         prompt_ids: list[int] = []
         if chunk_index > 0:
@@ -203,7 +250,8 @@ def forcing_stream(
             if prompt_ids
             else None
         )
-        yield boundary
+        if not recovery_enabled:
+            yield boundary
 
         verification_start = (
             seek + resolved_window.replay_seconds
@@ -256,7 +304,7 @@ def forcing_stream(
                 trigger_reason = monitored.decision.trigger_reason
                 break
             if (
-                anomaly_mode == "recovery"
+                recovery_enabled
                 and chunk_index > 0
                 and resolved_window is not None
                 and primary_match is None
@@ -275,7 +323,7 @@ def forcing_stream(
                 if verification_requests_recovery(primary_match):
                     trigger_reason = "low_overlap_verification"
                     break
-            if anomaly_mode != "recovery":
+            if not recovery_enabled:
                 tracker.feed(token)
                 yield token
         ended = primary_generation.ended
@@ -297,16 +345,16 @@ def forcing_stream(
             )
         if (
             trigger_reason is None
-            and anomaly_mode == "recovery"
+            and recovery_enabled
             and chunk_index > 0
             and resolved_window is not None
             and verification_requests_recovery(primary_match)
         ):
             trigger_reason = "low_overlap_verification"
         recovery_event: RecoveryDiagnosticsEvent | None = None
-        if anomaly_mode == "recovery" and trigger_reason is not None:
+        if recovery_enabled and trigger_reason is not None:
             seed = derive_recovery_seed(recovery_seed, chunk_index, 0)
-            shifted_seek = max(0.0, seek - 1.0)
+            shifted_seek = max(0.0, seek - recovery_shift_seconds)
             shifted_start = round(shifted_seek * _SAMPLE_RATE)
             segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
             shifted_chunk = wav[:, shifted_start : shifted_start + segment_samples]
@@ -344,17 +392,25 @@ def forcing_stream(
             secondary_forbidden_tokens = forbidden_tokens
             external_secondary: SecondaryRecoveryResult | None = None
             if secondary_recovery_runner is not None:
-                normal_start = round(seek * _SAMPLE_RATE)
-                normal_chunk = wav[:, normal_start : normal_start + segment_samples]
-                if normal_chunk.shape[-1] < segment_samples:
-                    normal_chunk = F.pad(
-                        normal_chunk,
-                        (0, segment_samples - normal_chunk.shape[-1]),
-                    )
+                secondary_chunk = shifted_chunk if secondary_recovery_shifted else None
+                secondary_prompt_ids = (
+                    shifted_prompt_ids if secondary_recovery_shifted else prompt_ids
+                )
+                secondary_seek = shifted_seek if secondary_recovery_shifted else seek
+                if secondary_chunk is None:
+                    normal_start = round(seek * _SAMPLE_RATE)
+                    secondary_chunk = wav[
+                        :, normal_start : normal_start + segment_samples
+                    ]
+                    if secondary_chunk.shape[-1] < segment_samples:
+                        secondary_chunk = F.pad(
+                            secondary_chunk,
+                            (0, segment_samples - secondary_chunk.shape[-1]),
+                        )
                 external_secondary = secondary_recovery_runner(
                     SecondaryRecoveryRequest(
-                        audio_chunk=normal_chunk.detach().cpu(),
-                        prompt_ids=tuple(prompt_ids),
+                        audio_chunk=secondary_chunk.detach().cpu(),
+                        prompt_ids=tuple(secondary_prompt_ids),
                         instrument_group=instrument_group,
                         forbidden_token_ids=(
                             tuple(int(token) for token in forbidden_tokens.tolist())
@@ -369,8 +425,9 @@ def forcing_stream(
                         expected_vocab=tuple(self._tokenizer._vocab),
                     )
                 )
-                secondary_name = "secondary_model"
-                secondary_sampling = False
+                if external_secondary is not None:
+                    secondary_name = "secondary_model"
+                    secondary_sampling = False
             elif recovery_model_loader is not None:
                 if secondary_model is None:
                     secondary_model = recovery_model_loader()
@@ -535,15 +592,15 @@ def forcing_stream(
                 name = "secondary_model"
                 tokens = list(external_secondary.tokens)
                 candidate_tokens[name] = tokens
-                candidate_origins[name] = seek
-                candidate_prompt_lengths[name] = len(prompt_ids)
+                candidate_origins[name] = secondary_seek
+                candidate_prompt_lengths[name] = len(secondary_prompt_ids)
                 candidate_ended_by_name[name] = external_secondary.emitted_eos
                 candidate_abort_reasons[name] = None
                 candidate_reached_checkpoints[name] = True
                 candidate_diagnostics_by_name[name] = evaluate_candidate(
                     name,
                     tokens,
-                    len(prompt_ids),
+                    len(secondary_prompt_ids),
                     external_secondary.emitted_eos,
                     self._tokenizer._vocab,
                     verification_match=overlap_runtime.match_verification(
@@ -551,13 +608,13 @@ def forcing_stream(
                         previous_tokens,
                         previous_seek,
                         tokens,
-                        seek,
+                        secondary_seek,
                         verification_start,
                         verification_end,
                     ),
                     model_name=external_secondary.model_name,
                     sampling=False,
-                    condition_seek_time=seek,
+                    condition_seek_time=secondary_seek,
                 )
 
             candidate_names = ["shifted_replay", secondary_name]
@@ -681,15 +738,23 @@ def forcing_stream(
                             close_candidate()
                 if selected_name != "primary":
                     primary_generation.close()
-                if selected_origin != seek:
-                    ownership_end = next_seek or (seek + _SEGMENT_DURATION)
-                    selected_tokens = overlap_runtime.canonicalize_tokens(
-                        self,
-                        selected_tokens,
-                        selected_origin,
-                        seek,
-                        ownership_end,
-                    )
+                selected_reference_tokens = selected_tokens
+                selected_reference_origin = selected_origin
+                selected_reference_end = min(
+                    selected_origin + _SEGMENT_DURATION,
+                    wav.shape[-1] / _SAMPLE_RATE,
+                )
+                ownership_end = min(
+                    next_seek or audio_duration,
+                    selected_reference_end,
+                )
+                selected_tokens = overlap_runtime.canonicalize_tokens(
+                    self,
+                    selected_tokens,
+                    selected_origin,
+                    ownership_start,
+                    ownership_end,
+                )
                 ended = candidate_ended_by_name.get(selected_name, ended)
             except RuntimeError as recovery_error:
                 if not ended:
@@ -716,7 +781,7 @@ def forcing_stream(
                 selected_tokens = chunk_tokens
             recovery_event = RecoveryDiagnosticsEvent(
                 chunk_index=chunk_index,
-                seek_time=seek,
+                seek_time=ownership_start,
                 trigger_reason=trigger_reason,
                 trigger_token_index=len(chunk_tokens) - len(prompt_ids),
                 base_seed=recovery_seed,
@@ -729,7 +794,62 @@ def forcing_stream(
                 selection_reason=selection_reason,
             )
 
-        if anomaly_mode == "recovery":
+        # Preserve condition-relative tokens for the next forcing prompt, but
+        # emit only the portion owned by this chunk on the canonical timeline.
+        if selected_reference_tokens is None:
+            selected_reference_tokens = selected_tokens
+            selected_reference_origin = condition_origin
+            selected_reference_end = min(
+                condition_origin + _SEGMENT_DURATION,
+                audio_duration,
+            )
+            selected_tokens = overlap_runtime.canonicalize_tokens(
+                self,
+                selected_tokens,
+                condition_origin,
+                ownership_start,
+                min(next_seek or audio_duration, selected_reference_end),
+            )
+
+        # A shifted winner cannot own beyond its condition. Replace every
+        # remaining fixed-grid entry with a new schedule rooted at coverage_end.
+        # The first condition reaches one overlap backward for forcing; later
+        # entries advance by the normal stride and return to condition==owner.
+        if (
+            recovery_enabled
+            and selected_reference_origin is not None
+            and selected_reference_origin != condition_origin
+            and selected_reference_end is not None
+            and next_seek is not None
+            and selected_reference_end < next_seek + (
+                overlap_window.overlap_seconds if overlap_window is not None else 0.0
+            )
+        ):
+            overlap_seconds = (
+                overlap_window.overlap_seconds if overlap_window is not None else 0.0
+            )
+            first_owner = selected_reference_end
+            first_origin = max(0.0, first_owner - overlap_seconds)
+            replacement: list[tuple[ConditioningAttributes | None, float, float]] = [
+                (None, first_origin, first_owner)
+            ]
+            origin = first_origin + stride
+            while origin < audio_duration:
+                replacement.append((None, origin, origin))
+                origin += stride
+            schedule[chunk_index + 1 :] = replacement
+            next_seek = first_owner
+            boundary = ChunkBoundary(ownership_start, next_seek)
+            (stderr_logger or logging.getLogger("muscriptor.stderr")).info(
+                "[muscriptor] recovery reflow: next condition %.2f-%.2fs; "
+                "ownership starts %.2fs",
+                first_origin,
+                min(first_origin + _SEGMENT_DURATION, audio_duration),
+                first_owner,
+            )
+
+        if recovery_enabled:
+            yield boundary
             for token in selected_tokens:
                 tracker.feed(token)
                 yield token
@@ -755,14 +875,15 @@ def forcing_stream(
         if anomaly_mode != "off":
             yield GenerationAnomalyEvent(
                 chunk_index=chunk_index,
-                seek_time=seek,
+                seek_time=ownership_start,
                 summary=primary_generation.finalize(),
             )
 
         if chunk_index > 0 and resolved_window is not None:
             yield OverlapDiagnosticsEvent(
                 chunk_index=chunk_index,
-                seek_time=seek,
+                seek_time=ownership_start,
+                condition_origin=condition_origin,
                 overlap_seconds=resolved_window.overlap_seconds,
                 replay_seconds=resolved_window.replay_seconds,
                 verification_seconds=resolved_window.verification_seconds,
@@ -770,13 +891,29 @@ def forcing_stream(
                     self,
                     previous_tokens,
                     previous_seek,
-                    selected_tokens,
-                    seek,
+                    selected_reference_tokens or selected_tokens,
+                    (
+                        selected_reference_origin
+                        if selected_reference_origin is not None
+                        else seek
+                    ),
                     verification_start,
                     verification_end,
                 ),
             )
 
-        previous_tokens = selected_tokens
-        previous_seek = seek
-        yield ProgressEvent(completed=chunk_index + 1, total=total)
+        reference_tokens = selected_reference_tokens or selected_tokens
+        reference_seek = (
+            selected_reference_origin
+            if selected_reference_origin is not None
+            else seek
+        )
+        previous_tokens = reference_tokens
+        previous_seek = reference_seek
+        ownership_end = next_seek or audio_duration
+        progress_completed = max(
+            progress_completed,
+            min(total, math.ceil(ownership_end / stride)),
+        )
+        yield ProgressEvent(completed=progress_completed, total=total)
+        chunk_index += 1
