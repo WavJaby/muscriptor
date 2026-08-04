@@ -197,7 +197,7 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
         instruments: Annotated[list[str], Form(default_factory=list)],
         # "true" fails loudly on tempo detection errors, "false" doesn't even try
         detect_tempo: Annotated[TempoDetection, Form()] = "best-effort",
-        anomaly_mode: Annotated[str, Form()] = "recovery",
+        anomaly_mode: Annotated[str, Form()] = "off",
         recovery_seed: Annotated[int, Form()] = 0,
         x_client_id: Annotated[str | None, Header()] = None,
     ) -> StreamingResponse:

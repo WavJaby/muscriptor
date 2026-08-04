@@ -50,7 +50,9 @@ def test_warmup_and_poll_boundaries_are_127_128_159_160():
 
 def test_two_high_polls_request_recovery():
     config = AnomalyMonitorConfig(trigger_score=3.0)
-    monitor = GenerationAnomalyMonitor("recovery", config)
+    monitor = GenerationAnomalyMonitor(
+        "recovery", config, allow_periodic_recovery=False
+    )
     decisions = _observe_repeated_with_shifts(monitor, 160)
     assert decisions[127].metrics.score >= 3.0
     assert decisions[127].action == "diagnostic_only"
@@ -89,6 +91,53 @@ def test_diagnostics_mode_never_requests_recovery():
     summary = monitor.finalize(False)
     assert not summary.requested_recovery
     assert summary.trigger_reason == "repetition_and_time_stall"
+
+
+def test_periodic_mode_collapse_requests_recovery_at_first_full_window():
+    monitor = GenerationAnomalyMonitor("recovery")
+    cycle = (
+        _event("shift", 1),
+        _event("program", 0),
+        _event("velocity", 1),
+        _event("pitch", 60),
+    )
+
+    decisions = [monitor.observe(cycle[index % len(cycle)]) for index in range(128)]
+
+    assert decisions[-1].action == "request_recovery"
+    assert decisions[-1].trigger_reason == "periodic_mode_collapse"
+    assert decisions[-1].metrics.repeated_8gram_rate == 1.0
+    assert decisions[-1].metrics.repeated_16gram_rate == 1.0
+
+
+def test_drums_profile_does_not_recover_periodic_rhythm_without_stall():
+    monitor = GenerationAnomalyMonitor("recovery", allow_periodic_recovery=False)
+    cycle = (_event("shift", 1), _event("drum", 38))
+
+    decisions = [monitor.observe(cycle[index % len(cycle)]) for index in range(160)]
+
+    assert all(decision.action != "request_recovery" for decision in decisions)
+
+
+def test_bass_profile_can_carry_one_periodic_window_across_chunks():
+    first = GenerationAnomalyMonitor("recovery", periodic_trigger_windows=2)
+    cycle = (_event("shift", 1), _event("pitch", 40))
+    first_decisions = [first.observe(cycle[index % len(cycle)]) for index in range(128)]
+    first_summary = first.finalize(True)
+
+    second = GenerationAnomalyMonitor(
+        "recovery",
+        periodic_trigger_windows=2,
+        initial_periodic_windows=first_summary.periodic_window_streak,
+    )
+    second_decisions = [
+        second.observe(cycle[index % len(cycle)]) for index in range(128)
+    ]
+
+    assert first_decisions[-1].action == "diagnostic_only"
+    assert first_summary.periodic_window_streak == 1
+    assert second_decisions[-1].action == "request_recovery"
+    assert second_decisions[-1].trigger_reason == "periodic_mode_collapse"
 
 
 def test_first_hard_trigger_is_not_overwritten_by_later_soft_trigger():

@@ -20,12 +20,22 @@ class AnomalyMonitorConfig:
     poll_tokens: int = 32
     trigger_score: float = 4.0
     consecutive_trigger_windows: int = 2
+    periodic_8gram_rate: float = 0.85
+    periodic_16gram_rate: float = 0.60
+    periodic_unique_token_rate: float = 0.10
 
     def __post_init__(self) -> None:
         if min(self.warmup_tokens, self.window_tokens, self.poll_tokens) <= 0:
             raise ValueError("anomaly token counts must be positive")
         if self.consecutive_trigger_windows <= 0:
             raise ValueError("consecutive_trigger_windows must be positive")
+        for value in (
+            self.periodic_8gram_rate,
+            self.periodic_16gram_rate,
+            self.periodic_unique_token_rate,
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError("periodic anomaly thresholds must be in [0, 1]")
 
 
 DEFAULT_ANOMALY_CONFIG = AnomalyMonitorConfig()
@@ -63,6 +73,7 @@ class MonitorSummary:
     trigger_reason: str | None
     last_metrics: AnomalyMetrics | None
     poll_metrics: tuple[AnomalyMetrics, ...]
+    periodic_window_streak: int = 0
 
 
 @dataclass(frozen=True)
@@ -81,11 +92,19 @@ class GenerationAnomalyMonitor:
         self,
         mode: AnomalyMode = "diagnostics",
         config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
+        *,
+        allow_periodic_recovery: bool = True,
+        periodic_trigger_windows: int = 1,
+        initial_periodic_windows: int = 0,
     ) -> None:
         if mode not in ("off", "diagnostics", "recovery"):
             raise ValueError(f"unknown anomaly mode: {mode}")
         self.mode = mode
         self.config = config
+        self.allow_periodic_recovery = allow_periodic_recovery
+        if periodic_trigger_windows <= 0:
+            raise ValueError("periodic_trigger_windows must be positive")
+        self.periodic_trigger_windows = periodic_trigger_windows
         self._symbols: deque[str] = deque(maxlen=config.window_tokens)
         self._generated_tokens = 0
         self._tokens_since_shift = 0
@@ -95,6 +114,8 @@ class GenerationAnomalyMonitor:
         self._last_metrics: AnomalyMetrics | None = None
         self._poll_metrics: list[AnomalyMetrics] = []
         self._hard_triggered = False
+        self._periodic_window_streak = initial_periodic_windows
+        self._polled_here = False
 
     def observe(self, event: Event) -> MonitorDecision:
         if self.mode == "off":
@@ -127,8 +148,16 @@ class GenerationAnomalyMonitor:
             return MonitorDecision("continue")
 
         metrics = self._compute_metrics()
+        self._polled_here = True
         self._last_metrics = metrics
         self._poll_metrics.append(metrics)
+        if self.allow_periodic_recovery:
+            if periodic_mode_collapse(metrics, self.config):
+                self._periodic_window_streak += 1
+                if self._periodic_window_streak >= self.periodic_trigger_windows:
+                    return self._decision(metrics, "periodic_mode_collapse")
+            else:
+                self._periodic_window_streak = 0
         if metrics.score >= self.config.trigger_score:
             self._consecutive_high_scores += 1
         else:
@@ -152,6 +181,9 @@ class GenerationAnomalyMonitor:
         return MonitorDecision("diagnostic_only", metrics, reason)
 
     def finalize(self, emitted_eos: bool) -> MonitorSummary:
+        periodic_window_streak = (
+            self._periodic_window_streak if self._polled_here else 0
+        )
         return MonitorSummary(
             mode=self.mode,
             generated_tokens=self._generated_tokens,
@@ -160,6 +192,7 @@ class GenerationAnomalyMonitor:
             trigger_reason=self._trigger_reason,
             last_metrics=self._last_metrics,
             poll_metrics=tuple(self._poll_metrics),
+            periodic_window_streak=periodic_window_streak,
         )
 
     def _should_poll(self) -> bool:
@@ -220,6 +253,19 @@ def repeated_ngram_rate(symbols: list[str], size: int) -> float:
     counts = Counter(tuple(symbols[index : index + size]) for index in range(total))
     repeated_occurrences = sum(count for count in counts.values() if count > 1)
     return repeated_occurrences / total
+
+
+def periodic_mode_collapse(
+    metrics: AnomalyMetrics,
+    config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
+) -> bool:
+    """Detect an exact long token cycle while musical time still advances."""
+    return (
+        metrics.window_tokens >= config.window_tokens
+        and metrics.repeated_8gram_rate >= config.periodic_8gram_rate
+        and metrics.repeated_16gram_rate >= config.periodic_16gram_rate
+        and metrics.unique_token_rate <= config.periodic_unique_token_rate
+    )
 
 
 def severity(

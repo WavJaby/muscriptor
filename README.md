@@ -221,13 +221,12 @@ class TranscriptionModel:
                 generated strictly in order, so it only works with
                 batch_size=1 (the default); set prelude_forcing=False
                 explicitly to use larger batches.
-            anomaly_mode: `diagnostics` (default) computes rolling issue-1
-                repetition and musical-time-stall metrics without changing
-                generated tokens. `off` performs no monitor work. `recovery`
-                can request recovery in monitor summaries but candidate
-                regeneration is not connected yet; CLI/server therefore expose
-                only `off` and `diagnostics`. Forced overlap prompt tokens do
-                not enter monitor counts or rolling windows.
+            anomaly_mode: `off` (default) performs no rolling anomaly monitor
+                work, keeping overlap evaluation isolated. `diagnostics`
+                records repetition and musical-time-stall metrics without
+                changing generated tokens. `recovery` enables monitored
+                recovery candidates. Forced overlap prompt tokens do not enter
+                monitor counts or rolling windows.
 
         Returns:
             Generator of NoteStartEvent, NoteEndEvent and ProgressEvent

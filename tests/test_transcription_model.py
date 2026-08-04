@@ -15,8 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from muscriptor.events import ChunkBoundary, ProgressEvent
 from muscriptor.diagnostics import diagnostic_stdout, route_iterator
+from muscriptor.events import ChunkBoundary, ProgressEvent
 from muscriptor.transcription_model import TranscriptionModel
 from muscriptor.utils.beats import BeatDetectionError
 
@@ -143,6 +143,8 @@ def _run(batches, *, batch_size, seek_times, no_eos_is_ok=False):
         fake,
         conditions,
         seek_times,
+        torch.zeros(1, round((max(seek_times) + 5.0) * 16000)),
+        None,
         batch_size,
         max_gen_len=64,
         use_sampling=False,

@@ -187,7 +187,7 @@ def transcribe(
                 "diagnostics only records metrics; off disables monitoring"
             ),
         ),
-    ] = "recovery",
+    ] = "off",
     recovery_seed: Annotated[
         int,
         typer.Option(

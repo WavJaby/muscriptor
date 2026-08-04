@@ -267,6 +267,8 @@ def _run_stream(scripts, tokenizer, *, seek_times, batch_size=1, prelude_forcing
             fake,
             [object()] * len(seek_times),
             seek_times,
+            torch.zeros(1, round((max(seek_times) + 5.0) * 16000)),
+            None,
             batch_size,
             max_gen_len=64,
             use_sampling=False,

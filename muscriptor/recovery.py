@@ -1,4 +1,4 @@
-"""Deterministic candidate selection for anomalous chunk generation."""
+"""Verification-driven recovery candidate validation and selection."""
 
 from __future__ import annotations
 
@@ -9,10 +9,16 @@ from typing import Literal
 
 import torch
 
-from muscriptor.generation_anomaly import semantic_gzip_ratio, semantic_symbol
+from muscriptor.overlap import OverlapMatch
 from muscriptor.tokenizer.notes import Event
 
-RecoveryCandidateName = Literal["overlap_replay", "tie_only", "primary"]
+RecoveryCandidateName = Literal[
+    "shifted_replay",
+    "new_seed",
+    "secondary_model",
+    "primary",
+]
+VERIFY_RECOVERY_THRESHOLD = 0.80
 
 
 @dataclass(frozen=True)
@@ -23,7 +29,10 @@ class RecoveryCandidateDiagnostics:
     emitted_eos: bool
     structural_valid: bool
     invalid_reason: str | None
-    gzip_ratio: float
+    verification_match: OverlapMatch
+    model_name: str | None = None
+    sampling: bool | None = None
+    condition_seek_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -36,13 +45,27 @@ class RecoveryDiagnosticsEvent:
     derived_seed: int
     attempt: int
     execution: Literal["sequential"]
+    trigger_match: OverlapMatch
     candidates: tuple[RecoveryCandidateDiagnostics, ...]
     selected_candidate: RecoveryCandidateName
     selection_reason: str
 
 
+def verification_requests_recovery(
+    match: OverlapMatch,
+    threshold: float = VERIFY_RECOVERY_THRESHOLD,
+) -> bool:
+    """Request recovery only for informative verification below the threshold."""
+    return (
+        match.informative
+        and match.score is not None
+        and match.comparable_evidence >= 4
+        and match.score < threshold
+    )
+
+
 def derive_recovery_seed(base_seed: int, chunk_index: int, attempt: int) -> int:
-    """Derive a stable signed-63-bit seed without coupling candidate identity."""
+    """Derive a stable signed-63-bit seed for one recovery attempt."""
     if min(base_seed, chunk_index, attempt) < 0:
         raise ValueError("recovery seed inputs must be non-negative")
     digest = hashlib.blake2b(digest_size=8)
@@ -65,35 +88,55 @@ def evaluate_candidate(
     prompt_tokens: int,
     emitted_eos: bool,
     vocab: list[Event],
+    *,
+    verification_match: OverlapMatch,
+    allow_missing_eos: bool = False,
+    forced_invalid_reason: str | None = None,
+    model_name: str | None = None,
+    sampling: bool | None = None,
+    condition_seek_time: float | None = None,
 ) -> RecoveryCandidateDiagnostics:
-    """Validate chunk grammar and score only the generated suffix."""
+    """Validate EOS/grammar and attach the candidate's verification evidence."""
     reason = _structural_invalid_reason(tokens, vocab)
-    if not emitted_eos:
+    if forced_invalid_reason is not None:
+        reason = forced_invalid_reason
+    elif not emitted_eos and not allow_missing_eos:
         reason = "missing_eos"
-    generated = tokens[prompt_tokens:]
-    symbols = [semantic_symbol(vocab[token]) for token in generated]
     return RecoveryCandidateDiagnostics(
         name=name,
         prompt_tokens=prompt_tokens,
-        generated_tokens=len(generated),
+        generated_tokens=len(tokens[prompt_tokens:]),
         emitted_eos=emitted_eos,
         structural_valid=reason is None,
         invalid_reason=reason,
-        gzip_ratio=semantic_gzip_ratio(symbols),
+        verification_match=verification_match,
+        model_name=model_name,
+        sampling=sampling,
+        condition_seek_time=condition_seek_time,
     )
 
 
 def select_candidate(
     candidates: tuple[RecoveryCandidateDiagnostics, ...],
 ) -> tuple[RecoveryCandidateName, str]:
-    """Select the least repetitive valid candidate with stable tie-breaking."""
+    """Select the structurally valid candidate with the highest verify score."""
     valid = [candidate for candidate in candidates if candidate.structural_valid]
     if not valid:
-        raise RuntimeError("recovery produced no structurally valid EOS candidate")
-    selected = min(valid, key=lambda candidate: (candidate.gzip_ratio, candidate.name))
-    if len(valid) == 1:
-        return selected.name, "only_valid_candidate"
-    return selected.name, "lowest_semantic_gzip_ratio"
+        raise RuntimeError("recovery produced no valid EOS candidate")
+    selected = max(
+        valid,
+        key=lambda candidate: (
+            candidate.verification_match.score
+            if candidate.verification_match.score is not None
+            else -1.0
+        ),
+    )
+    reason = (
+        "only_valid_candidate"
+        if len(valid) == 1
+        else "highest_verification_score"
+    )
+    return selected.name, reason
 
 
 def _structural_invalid_reason(tokens: list[int], vocab: list[Event]) -> str | None:
