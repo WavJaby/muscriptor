@@ -1153,7 +1153,7 @@ def gather_rows(
     # maximum because the result has to be rectangular. Before A3 the tail
     # beyond a row's own end read that row's own slab; a row now holds pages
     # only for its own length, so the tail has no block at all and the lookup
-    # raised -- which is `docs/output-collapse/README.md` D1, and it takes the
+    # raised -- output-collapse D1, and it takes the
     # whole dense backend down on a real run.
     #
     # Read the tail as zeros, and keep the refusal exactly where it still means
@@ -1206,8 +1206,7 @@ def scatter_tokens(
 # Disabled 2026-08-24 on a measurement. A virtual reservation is a fixed mapping the driver may neither move nor overcommit, and it starves any other process sharing the card:
 # with reservations on, the BS-RoFormer subprocess beside this one took 30x longer and the run failed. Decode stalls are downstream of that, not the cause -- no run ever unmapped a byte.
 # Flip it back on when: a cold-cache two-song run keeps its separation span in the normal band with reservations enabled.
-# Until then the mechanism stays built, tested (`device_virtual_memory.py`) and unused -- it buys nothing today, because A2e-4 fires before any pool exists so nothing has ever been released in production.
-# Both arms: docs/deadlock/README.md. docs/paging/PLAN.md "A2e-2 is under suspicion".
+# Until then the mechanism stays built, tested (`device_virtual_memory.py`) and unused -- it buys nothing today, because A2e-4 fires before any pool exists so nothing has ever been released in production (A2e-2).
 _VIRTUAL_RESERVATIONS_ENABLED = False
 
 
