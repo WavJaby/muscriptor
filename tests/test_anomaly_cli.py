@@ -24,10 +24,8 @@ def test_generation_summary_expands_poll_records_before_summary():
         chunk_index=2,
         seek_time=8.0,
         summary=MonitorSummary(
-            mode="recovery",
             generated_tokens=140,
             emitted_eos=True,
-            requested_recovery=True,
             trigger_reason="periodic_mode_collapse",
             last_metrics=metrics,
             poll_metrics=(metrics,),

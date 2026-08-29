@@ -300,7 +300,35 @@ def decode_model_tokens(
                     end_time=action.time + MINIMUM_NOTE_DURATION_SEC, start_event=start
                 )
 
-    for item in stream:
+    response = None
+    iterator = iter(stream)
+    while True:
+        try:
+            item = iterator.send(response) if response is not None else next(iterator)
+        except StopIteration:
+            break
+        response = None
+        from muscriptor.generation_batch import (
+            GenerationControlRequest,
+            GenerationRequest,
+        )
+        from muscriptor.recovery_runtime import (
+            FirstChunkBootstrapEvent,
+            RecoveryCandidateGroupRequest,
+            RecoveryCandidateRequest,
+        )
+
+        if isinstance(
+            item,
+            (
+                GenerationRequest,
+                GenerationControlRequest,
+                RecoveryCandidateRequest,
+                RecoveryCandidateGroupRequest,
+            ),
+        ):
+            response = yield item
+            continue
         if isinstance(
             item,
             (
@@ -308,6 +336,7 @@ def decode_model_tokens(
                 OverlapDiagnosticsEvent,
                 GenerationAnomalyEvent,
                 RecoveryDiagnosticsEvent,
+                FirstChunkBootstrapEvent,
             ),
         ):
             # Advisory signals pass through without touching note state.

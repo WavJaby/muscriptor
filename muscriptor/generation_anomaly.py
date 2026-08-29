@@ -7,10 +7,13 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Literal
 
+from muscriptor.chunk_quality import (
+    AdaptiveChunkQualityAssessment,
+    ChunkQualityMetrics,
+)
 from muscriptor.tokenizer.notes import Event
 
 AnomalyMode = Literal["off", "diagnostics", "recovery"]
-MonitorAction = Literal["continue", "diagnostic_only", "request_recovery"]
 
 
 @dataclass(frozen=True)
@@ -23,9 +26,15 @@ class AnomalyMonitorConfig:
     periodic_8gram_rate: float = 0.85
     periodic_16gram_rate: float = 0.60
     periodic_unique_token_rate: float = 0.10
+    hard_stall_tokens: int = 80
 
     def __post_init__(self) -> None:
-        if min(self.warmup_tokens, self.window_tokens, self.poll_tokens) <= 0:
+        if min(
+            self.warmup_tokens,
+            self.window_tokens,
+            self.poll_tokens,
+            self.hard_stall_tokens,
+        ) <= 0:
             raise ValueError("anomaly token counts must be positive")
         if self.consecutive_trigger_windows <= 0:
             raise ValueError("consecutive_trigger_windows must be positive")
@@ -58,18 +67,15 @@ class AnomalyMetrics:
 
 
 @dataclass(frozen=True)
-class MonitorDecision:
-    action: MonitorAction
+class AnomalyObservation:
     metrics: AnomalyMetrics | None = None
     trigger_reason: str | None = None
 
 
 @dataclass(frozen=True)
 class MonitorSummary:
-    mode: AnomalyMode
     generated_tokens: int
     emitted_eos: bool
-    requested_recovery: bool
     trigger_reason: str | None
     last_metrics: AnomalyMetrics | None
     poll_metrics: tuple[AnomalyMetrics, ...]
@@ -83,23 +89,24 @@ class GenerationAnomalyEvent:
     chunk_index: int
     seek_time: float
     summary: MonitorSummary
+    chunk_quality: ChunkQualityMetrics | None = None
+    chunk_guard_action: str = "continue"
+    chunk_guard_reasons: tuple[str, ...] = ()
+    chunk_quality_reference_samples: int = 0
+    chunk_quality_assessment: AdaptiveChunkQualityAssessment | None = None
 
 
-class GenerationAnomalyMonitor:
-    """Observe generated tokens without owning or changing generation."""
+class RollingAnomalyMonitor:
+    """Compute rolling anomaly features without owning runtime policy."""
 
     def __init__(
         self,
-        mode: AnomalyMode = "diagnostics",
         config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
         *,
         allow_periodic_recovery: bool = True,
         periodic_trigger_windows: int = 1,
         initial_periodic_windows: int = 0,
     ) -> None:
-        if mode not in ("off", "diagnostics", "recovery"):
-            raise ValueError(f"unknown anomaly mode: {mode}")
-        self.mode = mode
         self.config = config
         self.allow_periodic_recovery = allow_periodic_recovery
         if periodic_trigger_windows <= 0:
@@ -109,7 +116,6 @@ class GenerationAnomalyMonitor:
         self._generated_tokens = 0
         self._tokens_since_shift = 0
         self._consecutive_high_scores = 0
-        self._requested_recovery = False
         self._trigger_reason: str | None = None
         self._last_metrics: AnomalyMetrics | None = None
         self._poll_metrics: list[AnomalyMetrics] = []
@@ -117,10 +123,11 @@ class GenerationAnomalyMonitor:
         self._periodic_window_streak = initial_periodic_windows
         self._polled_here = False
 
-    def observe(self, event: Event) -> MonitorDecision:
-        if self.mode == "off":
-            return MonitorDecision("continue")
+    @property
+    def generated_tokens(self) -> int:
+        return self._generated_tokens
 
+    def observe(self, event: Event) -> AnomalyObservation:
         self._generated_tokens += 1
         self._symbols.append(semantic_symbol(event))
         if event.type == "shift" and event.value > 0:
@@ -129,7 +136,10 @@ class GenerationAnomalyMonitor:
             self._tokens_since_shift += 1
 
         hard_reason = None
-        if self._tokens_since_shift >= 80 and not self._hard_triggered:
+        if (
+            self._tokens_since_shift >= self.config.hard_stall_tokens
+            and not self._hard_triggered
+        ):
             hard_reason = "musical_time_stall"
         if hard_reason is not None:
             self._hard_triggered = True
@@ -142,10 +152,10 @@ class GenerationAnomalyMonitor:
                 or metrics.repeated_16gram_rate >= 0.20
             ):
                 hard_reason = "repetition_and_time_stall"
-            return self._decision(metrics, hard_reason)
+            return self._observation(metrics, hard_reason)
 
         if not self._should_poll():
-            return MonitorDecision("continue")
+            return AnomalyObservation()
 
         metrics = self._compute_metrics()
         self._polled_here = True
@@ -155,7 +165,7 @@ class GenerationAnomalyMonitor:
             if periodic_mode_collapse(metrics, self.config):
                 self._periodic_window_streak += 1
                 if self._periodic_window_streak >= self.periodic_trigger_windows:
-                    return self._decision(metrics, "periodic_mode_collapse")
+                    return self._observation(metrics, "periodic_mode_collapse")
             else:
                 self._periodic_window_streak = 0
         if metrics.score >= self.config.trigger_score:
@@ -170,25 +180,24 @@ class GenerationAnomalyMonitor:
         ):
             reason = "anomaly_score"
 
-        return self._decision(metrics, reason)
+        return self._observation(metrics, reason)
 
-    def _decision(self, metrics: AnomalyMetrics, reason: str | None) -> MonitorDecision:
+    def _observation(
+        self,
+        metrics: AnomalyMetrics,
+        reason: str | None,
+    ) -> AnomalyObservation:
         if reason is not None and self._trigger_reason is None:
             self._trigger_reason = reason
-        if reason is not None and self.mode == "recovery":
-            self._requested_recovery = True
-            return MonitorDecision("request_recovery", metrics, reason)
-        return MonitorDecision("diagnostic_only", metrics, reason)
+        return AnomalyObservation(metrics, reason)
 
     def finalize(self, emitted_eos: bool) -> MonitorSummary:
         periodic_window_streak = (
             self._periodic_window_streak if self._polled_here else 0
         )
         return MonitorSummary(
-            mode=self.mode,
             generated_tokens=self._generated_tokens,
             emitted_eos=emitted_eos,
-            requested_recovery=self._requested_recovery,
             trigger_reason=self._trigger_reason,
             last_metrics=self._last_metrics,
             poll_metrics=tuple(self._poll_metrics),
@@ -213,7 +222,10 @@ class GenerationAnomalyMonitor:
             severity(repeated[16], 0.10, 0.20, higher_is_worse=True),
         )
         stall_severity = severity(
-            float(self._tokens_since_shift), 48, 80, higher_is_worse=True
+            float(self._tokens_since_shift),
+            max(1, round(self.config.hard_stall_tokens * 0.6)),
+            self.config.hard_stall_tokens,
+            higher_is_worse=True,
         )
         unique_severity = severity(unique_rate, 0.45, 0.30, higher_is_worse=False)
         score = 2.0 * repetition_severity + 1.5 * stall_severity + 1.0 * unique_severity

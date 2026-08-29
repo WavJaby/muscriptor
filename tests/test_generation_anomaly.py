@@ -3,7 +3,7 @@
 import pytest
 from muscriptor.generation_anomaly import (
     AnomalyMonitorConfig,
-    GenerationAnomalyMonitor,
+    RollingAnomalyMonitor,
     repeated_ngram_rate,
     semantic_gzip_ratio,
     semantic_symbol,
@@ -25,38 +25,21 @@ def _observe_repeated_with_shifts(monitor, count, *, start=0):
     return decisions
 
 
-def test_off_mode_does_no_metric_work():
-    monitor = GenerationAnomalyMonitor("off")
-    for _ in range(200):
-        decision = monitor.observe(_event("pitch", 60))
-        assert decision.action == "continue"
-        assert decision.metrics is None
-    summary = monitor.finalize(emitted_eos=False)
-    assert summary.generated_tokens == 0
-    assert summary.last_metrics is None
-    assert not summary.requested_recovery
-
-
 def test_warmup_and_poll_boundaries_are_127_128_159_160():
-    monitor = GenerationAnomalyMonitor("diagnostics")
+    monitor = RollingAnomalyMonitor()
     decisions = _observe_repeated_with_shifts(monitor, 160)
-    assert decisions[126].action == "continue"
-    assert decisions[127].action == "diagnostic_only"
+    assert decisions[126].metrics is None
     assert decisions[127].metrics.generated_tokens == 128
-    assert decisions[158].action == "continue"
-    assert decisions[159].action == "diagnostic_only"
+    assert decisions[158].metrics is None
     assert decisions[159].metrics.generated_tokens == 160
 
 
 def test_two_high_polls_request_recovery():
     config = AnomalyMonitorConfig(trigger_score=3.0)
-    monitor = GenerationAnomalyMonitor(
-        "recovery", config, allow_periodic_recovery=False
-    )
+    monitor = RollingAnomalyMonitor(config, allow_periodic_recovery=False)
     decisions = _observe_repeated_with_shifts(monitor, 160)
     assert decisions[127].metrics.score >= 3.0
-    assert decisions[127].action == "diagnostic_only"
-    assert decisions[159].action == "request_recovery"
+    assert decisions[127].trigger_reason is None
     assert decisions[159].trigger_reason == "anomaly_score"
 
 
@@ -67,12 +50,12 @@ def test_low_poll_resets_two_hit_streak():
         poll_tokens=8,
         trigger_score=2.0,
     )
-    monitor = GenerationAnomalyMonitor("recovery", config)
+    monitor = RollingAnomalyMonitor(config)
 
     first = [monitor.observe(_event("pitch", 60)) for _ in range(7)]
     first.append(monitor.observe(_event("shift", 1)))
     assert first[-1].metrics.score >= 2.0
-    assert first[-1].action == "diagnostic_only"
+    assert first[-1].trigger_reason is None
 
     # Eight distinct semantic symbols clear repetition/uniqueness severity.
     low = [monitor.observe(_event("program", index + 1)) for index in range(8)]
@@ -80,21 +63,19 @@ def test_low_poll_resets_two_hit_streak():
 
     high = [monitor.observe(_event("pitch", 60)) for _ in range(7)]
     high.append(monitor.observe(_event("shift", 1)))
-    assert high[-1].action == "diagnostic_only"
+    assert high[-1].trigger_reason is None
 
 
-def test_diagnostics_mode_never_requests_recovery():
-    monitor = GenerationAnomalyMonitor("diagnostics")
+def test_hard_trigger_is_reported_without_runtime_policy():
+    monitor = RollingAnomalyMonitor()
     decisions = [monitor.observe(_event("pitch", 60)) for _ in range(80)]
-    assert decisions[-1].action == "diagnostic_only"
     assert decisions[-1].trigger_reason == "repetition_and_time_stall"
     summary = monitor.finalize(False)
-    assert not summary.requested_recovery
     assert summary.trigger_reason == "repetition_and_time_stall"
 
 
-def test_periodic_mode_collapse_requests_recovery_at_first_full_window():
-    monitor = GenerationAnomalyMonitor("recovery")
+def test_periodic_mode_collapse_triggers_at_first_full_window():
+    monitor = RollingAnomalyMonitor()
     cycle = (
         _event("shift", 1),
         _event("program", 0),
@@ -104,29 +85,27 @@ def test_periodic_mode_collapse_requests_recovery_at_first_full_window():
 
     decisions = [monitor.observe(cycle[index % len(cycle)]) for index in range(128)]
 
-    assert decisions[-1].action == "request_recovery"
     assert decisions[-1].trigger_reason == "periodic_mode_collapse"
     assert decisions[-1].metrics.repeated_8gram_rate == 1.0
     assert decisions[-1].metrics.repeated_16gram_rate == 1.0
 
 
 def test_drums_profile_does_not_recover_periodic_rhythm_without_stall():
-    monitor = GenerationAnomalyMonitor("recovery", allow_periodic_recovery=False)
+    monitor = RollingAnomalyMonitor(allow_periodic_recovery=False)
     cycle = (_event("shift", 1), _event("drum", 38))
 
     decisions = [monitor.observe(cycle[index % len(cycle)]) for index in range(160)]
 
-    assert all(decision.action != "request_recovery" for decision in decisions)
+    assert all(decision.trigger_reason is None for decision in decisions)
 
 
 def test_bass_profile_can_carry_one_periodic_window_across_chunks():
-    first = GenerationAnomalyMonitor("recovery", periodic_trigger_windows=2)
+    first = RollingAnomalyMonitor(periodic_trigger_windows=2)
     cycle = (_event("shift", 1), _event("pitch", 40))
     first_decisions = [first.observe(cycle[index % len(cycle)]) for index in range(128)]
     first_summary = first.finalize(True)
 
-    second = GenerationAnomalyMonitor(
-        "recovery",
+    second = RollingAnomalyMonitor(
         periodic_trigger_windows=2,
         initial_periodic_windows=first_summary.periodic_window_streak,
     )
@@ -134,14 +113,13 @@ def test_bass_profile_can_carry_one_periodic_window_across_chunks():
         second.observe(cycle[index % len(cycle)]) for index in range(128)
     ]
 
-    assert first_decisions[-1].action == "diagnostic_only"
+    assert first_decisions[-1].trigger_reason is None
     assert first_summary.periodic_window_streak == 1
-    assert second_decisions[-1].action == "request_recovery"
     assert second_decisions[-1].trigger_reason == "periodic_mode_collapse"
 
 
 def test_first_hard_trigger_is_not_overwritten_by_later_soft_trigger():
-    monitor = GenerationAnomalyMonitor("diagnostics")
+    monitor = RollingAnomalyMonitor()
     for _ in range(160):
         monitor.observe(_event("pitch", 60))
     summary = monitor.finalize(False)
@@ -149,28 +127,27 @@ def test_first_hard_trigger_is_not_overwritten_by_later_soft_trigger():
 
 
 def test_eighty_tokens_without_shift_is_an_immediate_hard_trigger():
-    monitor = GenerationAnomalyMonitor("recovery")
+    monitor = RollingAnomalyMonitor()
     decisions = [monitor.observe(_event("program", index)) for index in range(80)]
-    assert all(decision.action == "continue" for decision in decisions[:79])
-    assert decisions[79].action == "request_recovery"
+    assert all(decision.trigger_reason is None for decision in decisions[:79])
     assert decisions[79].trigger_reason == "musical_time_stall"
     assert decisions[79].metrics.tokens_since_shift == 80
 
 
 def test_shift_resets_stall_counter():
-    monitor = GenerationAnomalyMonitor("recovery")
+    monitor = RollingAnomalyMonitor()
     for _ in range(79):
         monitor.observe(_event("program", 1))
     decision = monitor.observe(_event("shift", 1))
-    assert decision.action == "continue"
+    assert decision.trigger_reason is None
     for _ in range(79):
         decision = monitor.observe(_event("program", 1))
-    assert decision.action != "request_recovery"
+    assert decision.trigger_reason is None
     assert monitor._tokens_since_shift == 79
 
 
 def test_rolling_window_evicts_the_oldest_symbol_at_129():
-    monitor = GenerationAnomalyMonitor("diagnostics")
+    monitor = RollingAnomalyMonitor()
     monitor.observe(_event("program", 99))
     for index in range(127):
         monitor.observe(_event("shift", index + 1))
@@ -216,15 +193,13 @@ def test_lower_is_worse_severity_boundaries(value, expected):
     assert severity(value, 0.45, 0.30, higher_is_worse=False) == expected
 
 
-def test_finalize_preserves_recovery_state_and_last_metrics():
-    monitor = GenerationAnomalyMonitor("recovery")
+def test_finalize_preserves_trigger_state_and_last_metrics():
+    monitor = RollingAnomalyMonitor()
     for _ in range(80):
         decision = monitor.observe(_event("pitch", 60))
     summary = monitor.finalize(emitted_eos=False)
-    assert summary.mode == "recovery"
     assert summary.generated_tokens == 80
     assert not summary.emitted_eos
-    assert summary.requested_recovery
     assert summary.trigger_reason == decision.trigger_reason
     assert summary.last_metrics == decision.metrics
 
@@ -241,8 +216,3 @@ def test_finalize_preserves_recovery_state_and_last_metrics():
 def test_invalid_monitor_config_is_rejected(kwargs):
     with pytest.raises(ValueError):
         AnomalyMonitorConfig(**kwargs)
-
-
-def test_invalid_mode_is_rejected():
-    with pytest.raises(ValueError, match="unknown anomaly mode"):
-        GenerationAnomalyMonitor("invalid")

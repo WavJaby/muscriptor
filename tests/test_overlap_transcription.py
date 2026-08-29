@@ -1,11 +1,26 @@
 """Focused tests for fixed overlap replay and diagnostics."""
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
 import torch
+from muscriptor import overlap_runtime, recovery_runtime
+from muscriptor.chunk_quality import ChunkQualityHistory
 from muscriptor.events import ChunkBoundary, ProgressEvent, decode_model_tokens
 from muscriptor.generation_anomaly import GenerationAnomalyEvent
+from muscriptor.generation_batch import (
+    GenerationControlRequest,
+    GenerationControlResult,
+    GenerationRequest,
+    GenerationResult,
+)
+from muscriptor.generation_guard import (
+    DEFAULT_HARD_PITCH_ENVELOPE,
+    GenerationGuardConfig,
+    GuardFinding,
+)
+from muscriptor.generation_position import GenerationPosition
 from muscriptor.overlap import (
     DEFAULT_OVERLAP_WINDOW,
     OverlapDiagnosticsEvent,
@@ -14,9 +29,12 @@ from muscriptor.overlap import (
 )
 from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.recovery_runtime import (
-    SecondaryRecoveryRequest,
-    SecondaryRecoveryResult,
-    run_secondary_recovery_candidate,
+    RecoveryCandidateGroupRequest,
+    RecoveryCandidateRequest,
+    RecoveryCandidateResult,
+    _ShiftMarginCollector,
+    run_recovery_candidate,
+    run_recovery_candidates,
 )
 from muscriptor.tokenizer.mt3 import MT3Tokenizer
 from muscriptor.tokenizer.notes import NoteEvent, TieNoteEvent
@@ -59,7 +77,11 @@ def _run_stream(
     *,
     seek_times,
     max_gen_len=64,
-    anomaly_mode="off",
+    anomaly_detection=False,
+    overlap_detection=True,
+    recovery=False,
+    hard_pitch_envelope=None,
+    overlap_probe=False,
 ):
     prompts: list[list[int] | None] = []
 
@@ -88,10 +110,607 @@ def _run_stream(
             no_eos_is_ok=True,
             prelude_forcing=True,
             overlap_window=DEFAULT_OVERLAP_WINDOW,
-            anomaly_mode=anomaly_mode,
+            anomaly_detection=anomaly_detection,
+            overlap_detection=overlap_detection,
+            recovery=recovery,
+            _hard_pitch_envelope=hard_pitch_envelope,
+            _overlap_probe=overlap_probe,
         )
     )
     return stream, prompts
+
+
+def test_recovery_enforces_chunk_quality_when_anomaly_detection_is_disabled(
+    tokenizer,
+):
+    unsafe = encode_note_events([_note(0.2, 1)], _MAX_SHIFT_STEPS) + [_EOS]
+    safe = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS) + [_EOS]
+
+    stream, _ = _run_stream(
+        [_rows(unsafe), _rows(safe), _rows(safe)],
+        tokenizer,
+        seek_times=[0.0],
+        anomaly_detection=False,
+        recovery=True,
+        hard_pitch_envelope=DEFAULT_HARD_PITCH_ENVELOPE,
+        overlap_probe=True,
+    )
+
+    recovery = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert recovery.trigger_reason == "pitch_outside_hard_envelope"
+    assert recovery.selected_candidate == "shifted_replay"
+    assert recovery.overlap_probe is not None
+    assert recovery.overlap_probe.reference.name == "reference"
+    assert {stream.name for stream in recovery.overlap_probe.candidates} >= {
+        "primary",
+        "shifted_replay",
+    }
+    anomaly = next(
+        item for item in stream if isinstance(item, GenerationAnomalyEvent)
+    )
+    assert anomaly.chunk_quality is not None
+    assert anomaly.chunk_guard_action == "request_recovery"
+    assert anomaly.chunk_guard_reasons == ("pitch_outside_hard_envelope",)
+
+
+def test_adaptive_advisory_cannot_empty_the_legal_candidate_set(
+    tokenizer,
+    monkeypatch,
+):
+    complete = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS) + [_EOS]
+    incomplete = encode_note_events([_note(0.2, 62)], _MAX_SHIFT_STEPS)
+    original = recovery_runtime._evaluate_chunk_quality
+
+    def request_soft_recovery(*args, **kwargs):
+        metrics, _, _, assessment = original(*args, **kwargs)
+        finding = GuardFinding(
+            "chunk_quality",
+            "warning",
+            "adaptive_peak_polyphony_outlier",
+        )
+        return metrics, "request_recovery", (finding,), assessment
+
+    monkeypatch.setattr(
+        recovery_runtime,
+        "_evaluate_chunk_quality",
+        request_soft_recovery,
+    )
+    stream, _ = _run_stream(
+        [_rows(complete), _rows(incomplete), _rows(incomplete)],
+        tokenizer,
+        seek_times=[0.0],
+        recovery=True,
+    )
+
+    diagnostic = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert diagnostic.selected_candidate == "primary"
+    assert diagnostic.selection_reason == "primary_reference_eligible"
+    assert diagnostic.candidates[0].name == "primary"
+    assert diagnostic.candidates[0].structural_valid
+    assert any(item == _INDEX[("pitch", 60)] for item in stream)
+
+
+def test_recovery_discards_non_eos_chunk_when_anomaly_detection_is_disabled(
+    tokenizer,
+):
+    incomplete = encode_note_events([_drum(0.2, 36)], _MAX_SHIFT_STEPS)
+
+    stream, _ = _run_stream(
+        [
+            _rows(incomplete),
+            _rows(incomplete),
+            _rows(incomplete),
+            _rows(incomplete),
+        ],
+        tokenizer,
+        seek_times=[0.0],
+        anomaly_detection=False,
+        recovery=True,
+    )
+
+    recovery = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert recovery.trigger_reason == "missing_eos_at_max_length"
+    assert recovery.selected_candidate == "discarded"
+    assert all(
+        not candidate.structural_valid for candidate in recovery.candidates
+    )
+    assert recovery.candidates[-1].name == "fresh_reanchor"
+
+
+def test_fresh_reanchor_recovers_after_three_invalid_candidates(tokenizer):
+    incomplete = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS)
+    fresh = encode_note_events([_note(0.3, 64)], _MAX_SHIFT_STEPS) + [_EOS]
+
+    stream, prompts = _run_stream(
+        [
+            _rows(incomplete),
+            _rows(incomplete),
+            _rows(incomplete),
+            _rows(fresh),
+        ],
+        tokenizer,
+        seek_times=[0.0],
+        recovery=True,
+    )
+
+    diagnostic = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert prompts[-1] is None
+    assert diagnostic.selected_candidate == "fresh_reanchor"
+    assert diagnostic.selection_reason == "fresh_reanchor_reference_eligible"
+    assert diagnostic.replay_start_time is None
+    assert diagnostic.verification_start_time is None
+    assert diagnostic.output_start_time == 0.0
+    assert diagnostic.output_end_time == 5.0
+    assert diagnostic.selected_reference_eligible
+    assert any(item == _INDEX[("pitch", 64)] for item in stream)
+
+
+def test_deferred_fresh_reanchor_is_standalone_larger_model_request(tokenizer):
+    incomplete = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS)
+    fresh = encode_note_events([_note(0.3, 64)], _MAX_SHIFT_STEPS)
+    model = _bare_model(tokenizer)
+    stream = model._generate_token_stream(
+        ["condition"],
+        [0.0],
+        torch.zeros(1, 5 * 16000),
+        None,
+        batch_size=1,
+        max_gen_len=256,
+        use_sampling=False,
+        temperature=1.0,
+        cfg_coef=1.0,
+        no_eos_is_ok=True,
+        prelude_forcing=True,
+        overlap_window=DEFAULT_OVERLAP_WINDOW,
+        anomaly_detection=True,
+        recovery=True,
+        _defer_generation=True,
+        _fresh_reanchor_model="large",
+    )
+
+    primary_request = next(stream)
+    assert isinstance(primary_request, GenerationRequest)
+    primary_handle = object()
+    item = stream.send(
+        GenerationResult(
+            tuple(incomplete),
+            False,
+            resident_handle=primary_handle,
+            guard_action="interrupt_to_recovery",
+            guard_findings=(
+                GuardFinding(
+                    "rolling_anomaly",
+                    "critical",
+                    "repetition_and_time_stall",
+                    observed_at=GenerationPosition(80, 125),
+                    suspected_start=GenerationPosition(1, 125),
+                    last_safe_frontier=GenerationPosition(0, 125),
+                ),
+            ),
+        )
+    )
+    while not isinstance(item, RecoveryCandidateGroupRequest):
+        item = next(stream)
+    group = item
+    assert len(group.requests) == 2
+    candidate_handles = (object(), object())
+    group_results = tuple(
+        RecoveryCandidateResult(
+            request.candidate_name,
+            tuple(incomplete),
+            False,
+            "small" if request.model_role == "primary" else "medium",
+            resident_handle=handle,
+        )
+        for request, handle in zip(group.requests, candidate_handles, strict=True)
+    )
+    item = stream.send(group_results)
+    discarded_handles = []
+    while not isinstance(item, RecoveryCandidateRequest):
+        if isinstance(item, GenerationControlRequest):
+            assert item.action == "discard"
+            discarded_handles.append(item.resident_handle)
+            item = stream.send(GenerationControlResult(discarded=True))
+        else:
+            item = next(stream)
+    request = item
+    assert discarded_handles == [*candidate_handles, primary_handle]
+    assert request.candidate_name == "fresh_reanchor"
+    assert request.target_model == "large"
+    assert request.prompt_ids == ()
+    assert request.verify_shift_value is None
+    assert request.recovery_group_claim is None
+    assert not request.requires_dependency_credit
+    assert request.guard_config is not None
+    assert request.guard_config.role == "fresh"
+
+    remaining = [
+        stream.send(
+            RecoveryCandidateResult(
+                "fresh_reanchor",
+                tuple(fresh),
+                True,
+                "large",
+            )
+        )
+    ]
+    remaining.extend(stream)
+    diagnostic = next(
+        item for item in remaining if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert diagnostic.selected_candidate == "fresh_reanchor"
+    assert diagnostic.selected_model_name == "large"
+    primary = next(
+        candidate for candidate in diagnostic.candidates if candidate.name == "primary"
+    )
+    finding = primary.guard_findings[0]
+    assert finding.suspected_start == GenerationPosition(1, 125)
+    assert finding.last_safe_frontier == GenerationPosition(0, 125)
+
+
+def _drive_deferred_policy(
+    tokenizer,
+    policy,
+    *,
+    trust_secondary,
+    failed_secondary_frontier=False,
+    seek_times=(0.0,),
+    return_stream=False,
+):
+    incomplete = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS)
+    model = _bare_model(tokenizer)
+    stream = model._generate_token_stream(
+        ["condition"] * len(seek_times),
+        list(seek_times),
+        torch.zeros(1, round((seek_times[-1] + 5.0) * 16000)),
+        None,
+        batch_size=1,
+        max_gen_len=256,
+        use_sampling=False,
+        temperature=1.0,
+        cfg_coef=1.0,
+        no_eos_is_ok=True,
+        prelude_forcing=True,
+        overlap_window=DEFAULT_OVERLAP_WINDOW,
+        anomaly_detection=True,
+        recovery=True,
+        recovery_selection=policy,
+        _defer_generation=True,
+    )
+    assert isinstance(next(stream), GenerationRequest)
+    item = stream.send(GenerationResult(tuple(incomplete), False))
+    while not isinstance(item, RecoveryCandidateGroupRequest):
+        item = next(stream)
+    handles = {request.candidate_name: object() for request in item.requests}
+    requests_by_name = {
+        request.candidate_name: request for request in item.requests
+    }
+    checkpoint_tokens = {
+        request.candidate_name: (
+            *request.prompt_ids,
+            *tokenizer.tie_section_token_ids([]),
+            _INDEX[("shift", request.verify_shift_value)],
+        )
+        for request in item.requests
+    }
+    results = tuple(
+        RecoveryCandidateResult(
+            request.candidate_name,
+            checkpoint_tokens[request.candidate_name],
+            False,
+            "medium" if request.model_role == "recovery" else "small",
+            resident_handle=handles[request.candidate_name],
+        )
+        for request in item.requests
+    )
+    item = stream.send(results)
+    controls = []
+    while True:
+        if isinstance(item, GenerationControlRequest):
+            name = next(name for name, handle in handles.items() if handle is item.resident_handle)
+            controls.append((item.action, name))
+            if item.action == "discard":
+                item = stream.send(GenerationControlResult(discarded=True))
+                continue
+            complete = name == "shifted_replay" or trust_secondary
+            completion_tokens = checkpoint_tokens[name] + (
+                (
+                    _INDEX[("shift", 50)],
+                    _INDEX[("program", 0)],
+                    _INDEX[("velocity", 1)],
+                    _INDEX[("pitch", 60)],
+                    _INDEX[("shift", 100)],
+                )
+                if name == "secondary_model"
+                and not complete
+                and failed_secondary_frontier
+                else ()
+            )
+            failure_findings = (
+                (
+                    GuardFinding(
+                        "rolling_anomaly",
+                        "critical",
+                        "periodic_mode_collapse",
+                        observed_at=GenerationPosition(
+                            len(completion_tokens)
+                            - len(requests_by_name[name].prompt_ids),
+                            120,
+                        ),
+                        suspected_start=GenerationPosition(
+                            len(completion_tokens)
+                            - len(requests_by_name[name].prompt_ids),
+                            100,
+                        ),
+                        last_safe_frontier=GenerationPosition(
+                            len(completion_tokens)
+                            - len(requests_by_name[name].prompt_ids)
+                            - 1,
+                            100,
+                        ),
+                    ),
+                )
+                if name == "secondary_model"
+                and not complete
+                and failed_secondary_frontier
+                else ()
+            )
+            item = stream.send(
+                GenerationResult(
+                    completion_tokens + ((_EOS,) if complete else ()),
+                    complete,
+                    guard_action=(
+                        "reject_candidate" if failure_findings else "continue"
+                    ),
+                    guard_findings=failure_findings,
+                )
+            )
+            continue
+        if isinstance(item, (RecoveryCandidateRequest, RecoveryDiagnosticsEvent)):
+            if return_stream:
+                return controls, item, stream
+            return controls, item
+        item = next(stream)
+
+
+def test_checkpoint_policy_resumes_only_checkpoint_winner(tokenizer, monkeypatch):
+    monkeypatch.setattr(
+        recovery_runtime,
+        "select_checkpoint_candidate",
+        lambda _primary, recoveries: recoveries[1],
+    )
+    controls, terminal = _drive_deferred_policy(
+        tokenizer,
+        "checkpoint",
+        trust_secondary=True,
+    )
+
+    assert controls == [
+        ("resume", "secondary_model"),
+        ("discard", "shifted_replay"),
+    ]
+    assert isinstance(terminal, RecoveryDiagnosticsEvent)
+    assert terminal.selected_candidate == "secondary_model"
+
+
+def test_checkpoint_policy_does_not_backtrack_after_winner_failure(
+    tokenizer,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        recovery_runtime,
+        "select_checkpoint_candidate",
+        lambda _primary, recoveries: recoveries[1],
+    )
+    controls, terminal = _drive_deferred_policy(
+        tokenizer,
+        "checkpoint",
+        trust_secondary=False,
+    )
+
+    assert controls == [
+        ("resume", "secondary_model"),
+        ("discard", "shifted_replay"),
+    ]
+    assert isinstance(terminal, RecoveryCandidateRequest)
+    assert terminal.candidate_name == "fresh_reanchor"
+
+
+def test_checkpoint_failure_retains_only_typed_safe_frontier(tokenizer, monkeypatch):
+    monkeypatch.setattr(
+        recovery_runtime,
+        "select_checkpoint_candidate",
+        lambda _primary, recoveries: recoveries[1],
+    )
+    controls, terminal = _drive_deferred_policy(
+        tokenizer,
+        "checkpoint",
+        trust_secondary=False,
+        failed_secondary_frontier=True,
+    )
+
+    assert controls == [
+        ("resume", "secondary_model"),
+        ("discard", "shifted_replay"),
+    ]
+    assert isinstance(terminal, RecoveryDiagnosticsEvent)
+    assert terminal.selected_candidate == "safe_frontier"
+    assert terminal.selection_reason == "safe_frontier_prefix_retained"
+    assert terminal.safe_frontier_source == "secondary_model"
+    assert terminal.safe_frontier_time == 1.0
+    assert not terminal.selected_reference_eligible
+
+
+def test_safe_frontier_reflows_next_owner_through_existing_prompt(tokenizer, monkeypatch):
+    monkeypatch.setattr(
+        recovery_runtime,
+        "select_checkpoint_candidate",
+        lambda _primary, recoveries: recoveries[1],
+    )
+    _, terminal, stream = _drive_deferred_policy(
+        tokenizer,
+        "checkpoint",
+        trust_secondary=False,
+        failed_secondary_frontier=True,
+        seek_times=(0.0, 4.0),
+        return_stream=True,
+    )
+    assert terminal.selected_candidate == "safe_frontier"
+
+    while True:
+        item = next(stream)
+        if isinstance(item, GenerationRequest):
+            next_request = item
+            break
+
+    assert next_request.prompt_ids
+    item = stream.send(
+        GenerationResult(tuple(next_request.prompt_ids), True)
+    )
+    while not isinstance(item, ChunkBoundary):
+        assert not isinstance(item, RecoveryCandidateGroupRequest)
+        item = next(stream)
+
+    assert item.seek_time == 1.0
+    assert item.next_seek_time == 4.0
+
+
+def test_safe_frontier_appends_reflow_after_last_planned_chunk(tokenizer, monkeypatch):
+    monkeypatch.setattr(
+        recovery_runtime,
+        "select_checkpoint_candidate",
+        lambda _primary, recoveries: recoveries[1],
+    )
+    _, terminal, stream = _drive_deferred_policy(
+        tokenizer,
+        "checkpoint",
+        trust_secondary=False,
+        failed_secondary_frontier=True,
+        return_stream=True,
+    )
+    assert terminal.safe_frontier_time == 1.0
+
+    while True:
+        item = next(stream)
+        if isinstance(item, GenerationRequest):
+            break
+
+    assert item.prompt_ids
+
+
+def test_completed_quality_resumes_shifted_only_after_untrusted_medium(tokenizer):
+    controls, terminal = _drive_deferred_policy(
+        tokenizer,
+        "completed_quality",
+        trust_secondary=False,
+    )
+
+    assert controls == [
+        ("resume", "secondary_model"),
+        ("resume", "shifted_replay"),
+    ]
+    assert isinstance(terminal, RecoveryCandidateRequest)
+    assert terminal.candidate_name == "fresh_reanchor"
+
+
+def test_completed_quality_discards_shifted_after_trusted_medium(tokenizer):
+    controls, terminal = _drive_deferred_policy(
+        tokenizer,
+        "completed_quality",
+        trust_secondary=True,
+    )
+
+    assert controls == [
+        ("resume", "secondary_model"),
+        ("discard", "shifted_replay"),
+    ]
+    assert isinstance(terminal, RecoveryDiagnosticsEvent)
+    assert terminal.selected_candidate == "secondary_model"
+
+
+def test_disabling_overlap_detection_does_not_disable_non_eos_recovery(tokenizer):
+    incomplete = encode_note_events([_drum(0.2, 36)], _MAX_SHIFT_STEPS)
+    safe = encode_note_events([_drum(0.2, 38)], _MAX_SHIFT_STEPS) + [_EOS]
+
+    stream, _ = _run_stream(
+        [_rows(incomplete), _rows(safe), _rows(safe), _rows(safe)],
+        tokenizer,
+        seek_times=[0.0],
+        overlap_detection=False,
+        recovery=True,
+    )
+
+    recovery = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert recovery.trigger_reason == "missing_eos_at_max_length"
+    assert recovery.selected_candidate != "discarded"
+
+
+def test_disabling_recovery_discards_unsafe_primary_without_candidates(tokenizer):
+    unsafe = encode_note_events([_note(0.2, 1)], _MAX_SHIFT_STEPS) + [_EOS]
+
+    stream, prompts = _run_stream(
+        [_rows(unsafe)],
+        tokenizer,
+        seek_times=[0.0],
+        recovery=False,
+        hard_pitch_envelope=DEFAULT_HARD_PITCH_ENVELOPE,
+    )
+
+    diagnostic = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert len(prompts) == 1
+    assert diagnostic.execution == "disabled"
+    assert diagnostic.trigger_reason == "pitch_outside_hard_envelope"
+    assert len(diagnostic.candidates) == 1
+    assert diagnostic.candidates[0].name == "primary"
+    assert diagnostic.candidates[0].invalid_reason == "pitch_outside_hard_envelope"
+    assert diagnostic.selected_candidate == "discarded"
+    assert not any(item == _INDEX[("pitch", 1)] for item in stream)
+
+
+def test_disabling_recovery_keeps_soft_advisory_primary(tokenizer, monkeypatch):
+    complete = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS) + [_EOS]
+    original = recovery_runtime._evaluate_chunk_quality
+
+    def request_soft_recovery(*args, **kwargs):
+        metrics, _, _, assessment = original(*args, **kwargs)
+        finding = GuardFinding(
+            "chunk_quality",
+            "warning",
+            "adaptive_peak_polyphony_outlier",
+        )
+        return metrics, "request_recovery", (finding,), assessment
+
+    monkeypatch.setattr(
+        recovery_runtime,
+        "_evaluate_chunk_quality",
+        request_soft_recovery,
+    )
+    stream, _ = _run_stream(
+        [_rows(complete)],
+        tokenizer,
+        seek_times=[0.0],
+        recovery=False,
+    )
+
+    diagnostic = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert diagnostic.execution == "disabled"
+    assert diagnostic.selected_candidate == "primary"
+    assert diagnostic.selection_reason == "primary_legal_recovery_disabled"
+    assert any(item == _INDEX[("pitch", 60)] for item in stream)
 
 
 def test_overlap_window_defaults_and_stride():
@@ -100,6 +719,49 @@ def test_overlap_window_defaults_and_stride():
     assert DEFAULT_OVERLAP_WINDOW.verification_seconds == 0.4
     assert DEFAULT_OVERLAP_WINDOW.overlap_seconds == 1.0
     assert DEFAULT_OVERLAP_WINDOW.stride_seconds == 4.0
+
+
+def test_empty_reference_reanchors_without_overlap_or_phase_shift(tokenizer):
+    chunk0 = [_EOS]
+    chunk1 = encode_note_events(
+        [
+            _note(4.2, 60),
+            _note(4.4, 60, velocity=0),
+            _note(8.65, 63),
+            _note(8.70, 63, velocity=0),
+            _note(8.75, 64),
+            _note(8.80, 64, velocity=0),
+        ],
+        _MAX_SHIFT_STEPS,
+        start_time=4.0,
+    ) + [_EOS]
+    chunk2 = encode_note_events(
+        [_note(8.2, 62), _note(8.4, 62, velocity=0)],
+        _MAX_SHIFT_STEPS,
+        start_time=8.0,
+    ) + [_EOS]
+    model = _bare_model(tokenizer)
+    assert len(
+        overlap_runtime.note_events_in_range(model, chunk1, 4.0, 8.0, 9.0)
+    ) >= 4
+
+    stream, prompts = _run_stream(
+        [_rows(chunk0), _rows(chunk1), _rows(chunk2), _rows([_EOS]), _rows([_EOS])],
+        tokenizer,
+        seek_times=[0.0, 4.0, 8.0],
+        overlap_detection=True,
+    )
+
+    assert prompts[1] is None
+    assert [item for item in stream if isinstance(item, ChunkBoundary)] == [
+        ChunkBoundary(0.0, 4.0),
+        ChunkBoundary(4.0, 8.0),
+        ChunkBoundary(8.0, None),
+    ]
+    diagnostics = [
+        item for item in stream if isinstance(item, OverlapDiagnosticsEvent)
+    ]
+    assert [diagnostic.chunk_index for diagnostic in diagnostics] == [2]
 
 
 def test_primary_stream_emits_rolling_anomaly_summary(tokenizer):
@@ -111,7 +773,7 @@ def test_primary_stream_emits_rolling_anomaly_summary(tokenizer):
         tokenizer,
         seek_times=[0.0],
         max_gen_len=160,
-        anomaly_mode="diagnostics",
+        anomaly_detection=True,
     )
 
     event = next(item for item in stream if isinstance(item, GenerationAnomalyEvent))
@@ -211,7 +873,7 @@ def test_dynamic_verify_counts_open_state_at_start_and_end(tokenizer):
     assert match.comparable_evidence == 4
 
 
-def test_secondary_candidate_helper_returns_only_completed_plain_data(tokenizer):
+def test_recovery_candidate_helper_returns_only_completed_plain_data(tokenizer):
     model = _bare_model(tokenizer)
     model._model_name = "medium"
     model._build_conditions = lambda chunk, instrument_group=None: [
@@ -228,12 +890,13 @@ def test_secondary_candidate_helper_returns_only_completed_plain_data(tokenizer)
         yield torch.tensor([_EOS])
 
     model._model = SimpleNamespace(generate=generate)
-    request = SecondaryRecoveryRequest(
-        audio_chunk=torch.zeros(1, 5 * 16000),
+    request = RecoveryCandidateRequest(
+        candidate_name="secondary_model",
+        condition=("cpu", "drums"),
         prompt_ids=prompt_ids,
-        instrument_group="drums",
         forbidden_token_ids=(12, 13),
         max_gen_len=256,
+        use_sampling=False,
         temperature=1.0,
         cfg_coef=1.0,
         expected_eos_id=tokenizer.eos_id,
@@ -241,9 +904,9 @@ def test_secondary_candidate_helper_returns_only_completed_plain_data(tokenizer)
         expected_vocab=tuple(tokenizer._vocab),
     )
 
-    result = run_secondary_recovery_candidate(model, request)
+    result = run_recovery_candidate(model, request)
 
-    assert isinstance(result, SecondaryRecoveryResult)
+    assert isinstance(result, RecoveryCandidateResult)
     assert result.tokens == (*prompt_ids, generated)
     assert result.emitted_eos
     assert result.model_name == "medium"
@@ -251,7 +914,114 @@ def test_secondary_candidate_helper_returns_only_completed_plain_data(tokenizer)
     assert calls[0]["conditions"] == [("cpu", "drums")]
     assert not calls[0]["use_sampling"]
     assert calls[0]["generator"] is None
-    assert calls[0]["forbidden_tokens"].tolist() == [12, 13]
+    mask = calls[0]["forbidden_tokens"]
+    assert mask.shape == (1, len(tokenizer._vocab))
+    assert mask[0, 12] and mask[0, 13]
+    assert mask.sum() == 2
+
+
+def test_recovery_session_key_ignores_per_row_guard_roles(
+    tokenizer,
+):
+    request = RecoveryCandidateRequest(
+        candidate_name="bootstrap",
+        condition="condition",
+        prompt_ids=(),
+        forbidden_token_ids=(),
+        max_gen_len=256,
+        use_sampling=False,
+        temperature=1.0,
+        cfg_coef=1.0,
+        expected_eos_id=tokenizer.eos_id,
+        expected_frame_rate=tokenizer.frame_rate,
+        expected_vocab=tuple(tokenizer._vocab),
+        guard_config=GenerationGuardConfig(mode="recovery", role="primary"),
+    )
+    candidate = dataclasses.replace(
+        request,
+        candidate_name="secondary_model",
+        guard_config=GenerationGuardConfig(mode="recovery", role="recovery"),
+    )
+
+    assert request.session_compatibility_key == candidate.session_compatibility_key
+
+
+def test_secondary_candidates_share_one_generation_with_per_row_constraints(
+    tokenizer,
+):
+    model = _bare_model(tokenizer)
+    model._model_name = "medium"
+    prompt_ids = tuple(tokenizer.tie_section_token_ids([]))
+    generated = _INDEX[("shift", 80)]
+    calls = []
+
+    def generate(prompt=None, **kwargs):
+        calls.append((prompt.clone(), kwargs))
+        yield from prompt.T
+        yield torch.tensor([generated, generated])
+        yield torch.tensor([_EOS, _EOS])
+
+    model._model = SimpleNamespace(generate=generate)
+
+    def request(level, instrument, forbidden):
+        return RecoveryCandidateRequest(
+            candidate_name="secondary_model",
+            condition=(pytest.approx(level), instrument),
+            prompt_ids=prompt_ids,
+            forbidden_token_ids=forbidden,
+            max_gen_len=256,
+            use_sampling=False,
+            temperature=1.0,
+            cfg_coef=1.0,
+            expected_eos_id=tokenizer.eos_id,
+            expected_frame_rate=tokenizer.frame_rate,
+            expected_vocab=tuple(tokenizer._vocab),
+        )
+
+    results = run_recovery_candidates(
+        model,
+        (
+            request(0.1, "drums", (12, 13)),
+            request(0.2, "electric_bass", (14, 15)),
+        ),
+    )
+
+    assert len(calls) == 1
+    prompt, kwargs = calls[0]
+    assert prompt.shape == (2, len(prompt_ids))
+    assert kwargs["conditions"] == [
+        (pytest.approx(0.1), "drums"),
+        (pytest.approx(0.2), "electric_bass"),
+    ]
+    mask = kwargs["forbidden_tokens"]
+    assert mask.shape == (2, len(tokenizer._vocab))
+    assert mask[0, 12] and mask[0, 13] and not mask[0, 14]
+    assert mask[1, 14] and mask[1, 15] and not mask[1, 12]
+    assert [result.tokens for result in results] == [
+        (*prompt_ids, generated),
+        (*prompt_ids, generated),
+    ]
+    assert all(result.emitted_eos for result in results)
+
+
+def test_shift_margin_compares_chosen_shift_with_best_legal_token(tokenizer):
+    vocab = tuple(tokenizer._vocab)
+    shift_id = next(
+        index for index, event in enumerate(vocab) if event.type == "shift"
+    )
+    competitor = next(index for index in range(len(vocab)) if index != shift_id)
+    logits = torch.full((1, len(vocab)), -10.0)
+    logits[0, shift_id] = 2.25
+    logits[0, competitor] = 2.0
+    collector = _ShiftMarginCollector(vocab)
+
+    collector.append(
+        torch.empty(1, 1),
+        logits,
+        torch.tensor([shift_id]),
+    )
+
+    assert collector.margins == [0.25]
 
 
 def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
@@ -287,18 +1057,8 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
         _MAX_SHIFT_STEPS,
         start_time=2.8,
     )[1:] + [_EOS]
-    new_seed_suffix = encode_note_events(
-        [_drum(4.45, 55), _drum(4.50, 56), _drum(4.65, 57), _drum(4.70, 58)],
-        _MAX_SHIFT_STEPS,
-        start_time=3.8,
-    )[1:] + [
-        _INDEX[("shift", 100)],
-        _INDEX[("drum", 59)],
-        _EOS,
-    ]
-    scripts = [chunk0, primary_suffix, shifted_suffix, [_EOS]]
+    scripts = [chunk0, primary_suffix, shifted_suffix, [_EOS], [_EOS]]
     calls = []
-    secondary_requests: list[SecondaryRecoveryRequest] = []
 
     def generate(prompt=None, **kwargs):
         index = len(calls)
@@ -329,16 +1089,6 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
     original_conditions = ["chunk-0-condition", "chunk-1-condition"]
     wav = torch.arange(8 * 16000, dtype=torch.float32).unsqueeze(0)
 
-    def run_secondary(request: SecondaryRecoveryRequest) -> SecondaryRecoveryResult:
-        assert not isinstance(request, TranscriptionModel)
-        assert not hasattr(request, "_model")
-        secondary_requests.append(request)
-        return SecondaryRecoveryResult(
-            tokens=tuple(request.prompt_ids) + tuple(new_seed_suffix[:-1]),
-            emitted_eos=True,
-            model_name="medium",
-        )
-
     stream = list(
         model._generate_token_stream(
             original_conditions,
@@ -353,10 +1103,9 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
             no_eos_is_ok=True,
             prelude_forcing=True,
             overlap_window=DEFAULT_OVERLAP_WINDOW,
-            anomaly_mode="off",
-            overlap_recovery=True,
+            anomaly_detection=False,
+            recovery=True,
             recovery_seed=7,
-            secondary_recovery_runner=run_secondary,
         )
     )
 
@@ -379,22 +1128,20 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
         ],
         2.8,
     )
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert calls[1]["prompt"] == expected_normal_prompt
     assert calls[2]["prompt"] == expected_shifted_prompt
     assert calls[2]["condition"] == "shifted-condition"
     assert not calls[0]["use_sampling"] and not calls[1]["use_sampling"]
     assert calls[2]["use_sampling"]
     assert calls[2]["generator"].initial_seed() == recovery.derived_seed
+    assert calls[3]["condition"] == "shifted-condition"
+    assert calls[3]["prompt"] == expected_normal_prompt
+    assert calls[3]["use_sampling"]
+    assert calls[3]["generator"].initial_seed() == recovery.derived_seed
     assert calls[1]["pulled"][-1] == _EOS
     assert _INDEX[("shift", 100)] in calls[1]["pulled"]
     assert _INDEX[("pitch", 99)] in calls[1]["pulled"]
-    assert len(secondary_requests) == 1
-    secondary_request = secondary_requests[0]
-    assert list(secondary_request.prompt_ids) == expected_normal_prompt
-    assert secondary_request.audio_chunk.device.type == "cpu"
-    assert secondary_request.audio_chunk[0, 0] == pytest.approx(3.8 * 16000)
-
     assert len(shifted_chunks) == 3
     extended_wav, extended_group = shifted_chunks[0]
     shifted_wav, shifted_group = shifted_chunks[1]
@@ -402,27 +1149,29 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
     assert extended_wav.shape == shifted_wav.shape == (1, 5 * 16000)
     assert extended_wav[0, 0] == pytest.approx(3.8 * 16000)
     assert shifted_wav[0, 0] == pytest.approx(2.8 * 16000)
-    assert shifted_chunks[2][0][0, 0] == pytest.approx(6.4 * 16000)
+    assert shifted_chunks[2][0][0, 0] == pytest.approx(6.8 * 16000)
 
     assert recovery.trigger_reason == "low_overlap_verification"
     assert recovery.trigger_match.comparable_evidence >= 4
     assert recovery.selected_candidate == "shifted_replay"
-    assert recovery.selection_reason == "highest_verification_score"
+    assert recovery.selection_reason == "shifted_replay_reference_eligible"
     assert [candidate.name for candidate in recovery.candidates] == [
+        "primary",
         "shifted_replay",
-        "secondary_model",
+        "new_seed",
     ]
     assert [candidate.verification_match.f1 for candidate in recovery.candidates] == [
+        0.0,
         1.0,
         0.0,
     ]
     assert (
-        recovery.candidates[0].verification_match.score
-        > recovery.candidates[1].verification_match.score
+        recovery.candidates[1].verification_match.score
+        > recovery.candidates[2].verification_match.score
     )
-    assert recovery.candidates[0].emitted_eos
     assert recovery.candidates[1].emitted_eos
-    assert recovery.candidates[1].model_name == "medium"
+    assert recovery.candidates[2].emitted_eos
+    assert recovery.candidates[2].model_name == "secondary"
     assert all(
         candidate.verification_match.comparable_evidence >= 4
         for candidate in recovery.candidates
@@ -455,6 +1204,140 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
     assert overlap.verification_seconds == pytest.approx(0.6)
     assert overlap.overlap_seconds == pytest.approx(1.2)
     assert overlap.match.score == pytest.approx(1.0)
+
+
+def test_first_chunk_has_no_untrained_absolute_profile_rejection(tokenizer):
+    burst = [_note(0.20, pitch) for pitch in range(48, 60)]
+    primary = encode_note_events(burst, _MAX_SHIFT_STEPS) + [_EOS]
+    scripts = [primary]
+    calls = 0
+
+    def generate(prompt=None, **kwargs):
+        nonlocal calls
+        index = calls
+        calls += 1
+        if prompt is not None:
+            yield from (torch.tensor([token]) for token in prompt[0].tolist())
+        yield from (torch.tensor([token]) for token in scripts[index])
+
+    model = _bare_model(tokenizer)
+    model._model = SimpleNamespace(generate=generate)
+    model._build_conditions = lambda chunk, instrument_group=None: ["condition"]
+    stream = list(
+        model._generate_token_stream(
+            ["condition"],
+            [0.0],
+            torch.zeros(1, 5 * 16000),
+            "17",
+            batch_size=1,
+            max_gen_len=256,
+            use_sampling=False,
+            temperature=1.0,
+            cfg_coef=1.0,
+            no_eos_is_ok=False,
+            prelude_forcing=True,
+            overlap_window=DEFAULT_OVERLAP_WINDOW,
+            anomaly_detection=True,
+            recovery=True,
+        )
+    )
+
+    anomaly = next(
+        item for item in stream if isinstance(item, GenerationAnomalyEvent)
+    )
+    assert calls == 1
+    assert not any(
+        isinstance(item, RecoveryDiagnosticsEvent) for item in stream
+    )
+    assert anomaly.chunk_guard_action == "continue"
+    assert anomaly.chunk_guard_reasons == ()
+    assert anomaly.chunk_quality is not None
+    assert anomaly.chunk_quality.peak_polyphony == 12
+
+    boundary_index = stream.index(ChunkBoundary(0.0, None))
+    emitted = [
+        item for item in stream[boundary_index + 1 :] if isinstance(item, int)
+    ]
+    notes = model._note_events_in_range(emitted, 0.0, 0.0, 5.0)
+    assert notes == burst
+
+
+def test_deferred_bootstrap_declares_maximum_recovery_claim(tokenizer):
+    model = _bare_model(tokenizer)
+    model._model_name = "small"
+    stream = model._generate_token_stream(
+        ["condition"],
+        [0.0],
+        torch.zeros(1, 5 * 16000),
+        None,
+        batch_size=1,
+        max_gen_len=256,
+        use_sampling=False,
+        temperature=1.0,
+        cfg_coef=1.0,
+        no_eos_is_ok=True,
+        prelude_forcing=True,
+        overlap_window=DEFAULT_OVERLAP_WINDOW,
+        anomaly_detection=True,
+        recovery=True,
+        _defer_generation=True,
+        _first_chunk_model="medium",
+    )
+
+    request = next(stream)
+
+    assert isinstance(request, RecoveryCandidateRequest)
+    assert request.candidate_name == "bootstrap"
+    assert request.recovery_group_claim is not None
+    assert tuple(
+        (member.model_role, member.target_model)
+        for member in request.recovery_group_claim.members
+    ) == (("primary", "small"), ("recovery", None))
+    assert request.requires_dependency_credit
+    stream.close()
+
+
+def test_chunk_quality_history_is_shared_across_region_calls(tokenizer):
+    history = ChunkQualityHistory(64)
+    normal = encode_note_events(
+        [_note(0.20, 60), _note(0.40, 60, velocity=0)],
+        _MAX_SHIFT_STEPS,
+    ) + [_EOS]
+    model = _bare_model(tokenizer)
+    model._build_conditions = lambda chunk, instrument_group=None: ["condition"]
+
+    for expected_samples in range(3):
+        def generate(prompt=None, **kwargs):
+            if prompt is not None:
+                yield from (
+                    torch.tensor([token]) for token in prompt[0].tolist()
+                )
+            yield from (torch.tensor([token]) for token in normal)
+
+        model._model = SimpleNamespace(generate=generate)
+        stream = list(
+            model._generate_token_stream(
+                ["condition"],
+                [0.0],
+                torch.zeros(1, 5 * 16000),
+                "17",
+                batch_size=1,
+                max_gen_len=256,
+                use_sampling=False,
+                temperature=1.0,
+                cfg_coef=1.0,
+                no_eos_is_ok=False,
+                prelude_forcing=True,
+                overlap_window=DEFAULT_OVERLAP_WINDOW,
+                anomaly_detection=True,
+                recovery=True,
+                _chunk_quality_history=history,
+            )
+        )
+        anomaly = next(
+            item for item in stream if isinstance(item, GenerationAnomalyEvent)
+        )
+        assert anomaly.chunk_quality_reference_samples == expected_samples
 
 
 def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
@@ -492,10 +1375,10 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
     reflow = encode_note_events(
         [_drum(10.40, 65), _drum(11.20, 67), _drum(12.40, 68)],
         _MAX_SHIFT_STEPS,
-        start_time=8.9,
-    )[1:] + [_EOS]
+        start_time=9.3,
+    ) + [_EOS]
     following = [_EOS]
-    scripts = [previous, primary, shifted, reflow, following, [_EOS]]
+    scripts = [previous, primary, shifted, [_EOS], reflow, following, [_EOS]]
     calls = []
 
     def generate(prompt=None, **kwargs):
@@ -521,13 +1404,6 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
     model._build_conditions = build_conditions
     wav = torch.arange(17 * 16000, dtype=torch.float32).unsqueeze(0)
 
-    def run_secondary(request: SecondaryRecoveryRequest) -> SecondaryRecoveryResult:
-        return SecondaryRecoveryResult(
-            tokens=tuple(request.prompt_ids) + (_EOS,),
-            emitted_eos=True,
-            model_name="medium",
-        )
-
     stream = list(
         model._generate_token_stream(
             ["chunk-4", "chunk-8", "chunk-12"],
@@ -542,11 +1418,10 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
             no_eos_is_ok=True,
             prelude_forcing=True,
             overlap_window=DEFAULT_OVERLAP_WINDOW,
-            anomaly_mode="off",
-            overlap_recovery=True,
+            anomaly_detection=False,
+            recovery=True,
             recovery_shift_seconds=2.5,
             recovery_seed=7,
-            secondary_recovery_runner=run_secondary,
         )
     )
 
@@ -560,16 +1435,13 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
     assert boundaries == [
         ChunkBoundary(4.0, 8.0),
         ChunkBoundary(8.0, 10.3),
-        ChunkBoundary(10.3, 12.9),
-        ChunkBoundary(12.9, 16.5),
-        ChunkBoundary(16.5, None),
+        ChunkBoundary(10.3, 13.3),
+        ChunkBoundary(13.3, None),
     ]
 
-    # Each boundary resolves its own evidence. The recovery condition moves
-    # from 8.0 to 7.8, while the next boundary independently expands its base
-    # 9.3 origin to 8.9. Every rebuilt condition remains exactly five seconds.
+    # The empty reflow boundary starts at 9.3 without expansion. The next empty
+    # boundary reanchors at 13.3 without another phase shift.
     assert [chunk.shape[-1] for chunk in built_chunks] == [
-        5 * 16000,
         5 * 16000,
         5 * 16000,
         5 * 16000,
@@ -579,17 +1451,14 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
     assert built_chunks[0][0, -1] == pytest.approx(12.8 * 16000 - 1)
     assert built_chunks[1][0, 0] == pytest.approx(5.3 * 16000)
     assert built_chunks[1][0, -1] == pytest.approx(10.3 * 16000 - 1)
-    assert built_chunks[2][0, 0] == pytest.approx(8.9 * 16000)
-    assert built_chunks[2][0, -1] == pytest.approx(13.9 * 16000 - 1)
-    assert built_chunks[3][0, 0] == pytest.approx(12.5 * 16000)
-    assert built_chunks[3][0, int(4.5 * 16000) - 1] == 17 * 16000 - 1
+    assert built_chunks[2][0, 0] == pytest.approx(9.3 * 16000)
+    assert built_chunks[2][0, -1] == pytest.approx(14.3 * 16000 - 1)
+    assert built_chunks[3][0, 0] == pytest.approx(13.3 * 16000)
+    assert built_chunks[3][0, int(3.7 * 16000) - 1] == 17 * 16000 - 1
     assert built_chunks[3][0, -1] == 0
-    assert built_chunks[4][0, 0] == pytest.approx(16.1 * 16000)
-    assert built_chunks[4][0, int(0.9 * 16000) - 1] == 17 * 16000 - 1
-    assert built_chunks[4][0, -1] == 0
 
-    reflow_index = stream.index(ChunkBoundary(10.3, 12.9))
-    following_index = stream.index(ChunkBoundary(12.9, 16.5))
+    reflow_index = stream.index(ChunkBoundary(10.3, 13.3))
+    following_index = stream.index(ChunkBoundary(13.3, None))
     recovered_tokens = [
         item
         for item in stream[
@@ -606,7 +1475,7 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
         recovered_tokens, 8.0, 8.0, 12.0
     )
     reflowed_events = model._note_events_in_range(
-        reflow_tokens, 10.3, 10.3, 12.9
+        reflow_tokens, 10.3, 10.3, 13.3
     )
     assert _drum(10.40, 65) not in recovered_events
     assert _drum(10.80, 66) not in recovered_events
@@ -661,13 +1530,8 @@ def test_good_early_checkpoint_continues_primary_through_tail_and_eos(tokenizer)
             no_eos_is_ok=True,
             prelude_forcing=True,
             overlap_window=DEFAULT_OVERLAP_WINDOW,
-            anomaly_mode="recovery",
-            recovery_model_loader=lambda: pytest.fail(
-                "recovery model loaded without a recovery trigger"
-            ),
-            secondary_recovery_runner=lambda _request: pytest.fail(
-                "secondary runner called without a recovery trigger"
-            ),
+            anomaly_detection=True,
+            recovery=True,
         )
     )
 
@@ -680,26 +1544,200 @@ def test_good_early_checkpoint_continues_primary_through_tail_and_eos(tokenizer)
     assert overlap.match.score == pytest.approx(1.0)
 
 
-def test_recovery_model_requires_matching_device_and_tokenizer(tokenizer):
-    primary = _bare_model(tokenizer)
-    compatible = _bare_model(
-        MT3Tokenizer(instrument_vocabulary="MT3_FULL_PLUS", max_shift_steps=1001)
+def test_deferred_checkpoint_resumes_resident_primary_without_replaying_prefix(
+    tokenizer,
+):
+    reference_events = [
+        _drum(4.65, 36),
+        _drum(4.70, 38),
+        _drum(4.75, 42),
+        _drum(4.80, 46),
+    ]
+    chunk0 = encode_note_events(reference_events, _MAX_SHIFT_STEPS)
+    boundary = _INDEX[("shift", 100)]
+    tail_shift = _INDEX[("shift", 120)]
+    tail_drum = _INDEX[("drum", 50)]
+    primary = encode_note_events(
+        reference_events,
+        _MAX_SHIFT_STEPS,
+        start_time=4.0,
+    )[1:] + [boundary, tail_shift, tail_drum]
+    model = _bare_model(tokenizer)
+    stream = model._generate_token_stream(
+        ["chunk-0-condition", "chunk-1-condition"],
+        [0.0, 4.0],
+        torch.zeros(1, 9 * 16000),
+        None,
+        batch_size=1,
+        max_gen_len=256,
+        use_sampling=False,
+        temperature=1.0,
+        cfg_coef=1.0,
+        no_eos_is_ok=True,
+        prelude_forcing=True,
+        overlap_window=DEFAULT_OVERLAP_WINDOW,
+        anomaly_detection=True,
+        recovery=True,
+        _defer_generation=True,
+        _checkpoint_generation=True,
     )
-    primary._validate_recovery_model(compatible)
+    output = []
+    response = None
+    checkpoint_prefix = None
+    primary_full = None
+    handle = SimpleNamespace(session_id=41)
+    while True:
+        try:
+            item = stream.send(response) if response is not None else next(stream)
+        except StopIteration:
+            break
+        response = None
+        if isinstance(item, GenerationRequest):
+            assert item.recovery_group_claim is not None
+            assert item.requires_dependency_credit
+            if not item.checkpoint_token_ids:
+                response = GenerationResult(
+                    tuple(item.prompt_ids) + tuple(chunk0),
+                    True,
+                )
+                continue
+            full = tuple(item.prompt_ids) + tuple(primary)
+            primary_full = full
+            checkpoint_index = next(
+                index
+                for index, token in enumerate(full)
+                if token in item.checkpoint_token_ids
+            )
+            checkpoint_prefix = full[: checkpoint_index + 1]
+            response = GenerationResult(
+                checkpoint_prefix,
+                False,
+                resident_handle=handle,
+            )
+            continue
+        if isinstance(item, GenerationControlRequest):
+            assert item.action == "resume"
+            assert item.resident_handle is handle
+            assert checkpoint_prefix is not None
+            assert primary_full is not None
+            response = GenerationResult(
+                primary_full,
+                True,
+            )
+            continue
+        output.append(item)
 
-    wrong_device = _bare_model(tokenizer)
-    wrong_device._device = torch.device("meta")
-    with pytest.raises(ValueError, match="primary model device"):
-        primary._validate_recovery_model(wrong_device)
+    assert tail_drum in output
+    assert not any(isinstance(item, RecoveryDiagnosticsEvent) for item in output)
 
-    incompatible = _bare_model(
-        MT3Tokenizer(instrument_vocabulary="FULL", max_shift_steps=1001)
+
+def test_checkpoint_fallback_resumes_primary_to_eos_before_commit(tokenizer):
+    reference_events = [
+        _drum(4.65, 36),
+        _drum(4.70, 38),
+        _drum(4.75, 42),
+        _drum(4.80, 46),
+    ]
+    chunk0 = encode_note_events(reference_events, _MAX_SHIFT_STEPS)
+    boundary = _INDEX[("shift", 100)]
+    primary = encode_note_events(
+        [
+            _drum(4.65, 51),
+            _drum(4.70, 52),
+            _drum(4.75, 53),
+            _drum(4.80, 54),
+        ],
+        _MAX_SHIFT_STEPS,
+        start_time=4.0,
+    )[1:] + [boundary, _INDEX[("shift", 120)], _INDEX[("drum", 50)]]
+    model = _bare_model(tokenizer)
+    model._build_conditions = lambda chunk, instrument_group=None: ["shifted"]
+    stream = model._generate_token_stream(
+        ["chunk-0", "chunk-1"],
+        [0.0, 4.0],
+        torch.zeros(1, 9 * 16000),
+        None,
+        batch_size=1,
+        max_gen_len=256,
+        use_sampling=False,
+        temperature=1.0,
+        cfg_coef=1.0,
+        no_eos_is_ok=True,
+        prelude_forcing=True,
+        overlap_window=DEFAULT_OVERLAP_WINDOW,
+        anomaly_detection=True,
+        recovery=True,
+        recovery_selection="checkpoint",
+        _defer_generation=True,
+        _checkpoint_generation=True,
     )
-    with pytest.raises(ValueError, match="tokenizer is incompatible"):
-        primary._validate_recovery_model(incompatible)
+    response = None
+    primary_handle = object()
+    candidate_handles = (object(), object())
+    controls = []
+    output = []
+    primary_full = None
+    while True:
+        try:
+            item = stream.send(response) if response is not None else next(stream)
+        except StopIteration:
+            break
+        response = None
+        if isinstance(item, GenerationRequest):
+            if not item.checkpoint_token_ids:
+                response = GenerationResult(
+                    tuple(item.prompt_ids) + tuple(chunk0),
+                    True,
+                )
+                continue
+            primary_full = tuple(item.prompt_ids) + tuple(primary)
+            checkpoint_index = primary_full.index(boundary)
+            response = GenerationResult(
+                primary_full[: checkpoint_index + 1],
+                False,
+                resident_handle=primary_handle,
+            )
+            continue
+        if isinstance(item, RecoveryCandidateGroupRequest):
+            response = tuple(
+                RecoveryCandidateResult(
+                    request.candidate_name,
+                    (),
+                    False,
+                    "medium" if request.model_role == "recovery" else "small",
+                    resident_handle=handle,
+                )
+                for request, handle in zip(
+                    item.requests,
+                    candidate_handles,
+                    strict=True,
+                )
+            )
+            continue
+        if isinstance(item, GenerationControlRequest):
+            controls.append((item.action, item.resident_handle))
+            if item.action == "resume":
+                assert item.resident_handle is primary_handle
+                assert primary_full is not None
+                response = GenerationResult(primary_full, True)
+            else:
+                response = GenerationControlResult(discarded=True)
+            continue
+        output.append(item)
+
+    assert controls == [
+        ("resume", primary_handle),
+        ("discard", candidate_handles[0]),
+        ("discard", candidate_handles[1]),
+    ]
+    diagnostic = next(
+        item for item in output if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert diagnostic.selected_candidate == "primary"
+    assert diagnostic.selected_reference_eligible
 
 
-def test_invalid_recoveries_resume_primary_iterator_for_safe_fallback(tokenizer):
+def test_invalid_recoveries_discard_chunk_without_resuming_primary(tokenizer):
     reference_events = [
         _drum(4.65, 36),
         _drum(4.70, 38),
@@ -725,20 +1763,28 @@ def test_invalid_recoveries_resume_primary_iterator_for_safe_fallback(tokenizer)
         _MAX_SHIFT_STEPS,
         start_time=4.0,
     )[1:]
-    scripts = [chunk0, primary, shifted_missing_eos, new_seed_missing_eos]
-    pulled = [[], [], [], []]
-    consumption_order = []
+    scripts = [
+        chunk0,
+        primary,
+        shifted_missing_eos,
+        new_seed_missing_eos,
+        [_EOS],
+        [_EOS],
+        [_EOS],
+    ]
+    pulled = [[] for _ in scripts]
+    prompts = []
     calls = 0
 
     def generate(prompt=None, **kwargs):
         nonlocal calls
         index = calls
         calls += 1
+        prompts.append(None if prompt is None else prompt[0].tolist())
         if prompt is not None:
             yield from (torch.tensor([token]) for token in prompt[0].tolist())
         for token in scripts[index]:
             pulled[index].append(token)
-            consumption_order.append((index, token))
             yield torch.tensor([token])
 
     model = _bare_model(tokenizer)
@@ -746,9 +1792,9 @@ def test_invalid_recoveries_resume_primary_iterator_for_safe_fallback(tokenizer)
     model._build_conditions = lambda chunk, instrument_group=None: ["shifted-condition"]
     stream = list(
         model._generate_token_stream(
-            ["chunk-0-condition", "chunk-1-condition"],
-            [0.0, 4.0],
-            torch.zeros(1, 9 * 16000),
+            ["chunk-0-condition", "chunk-1-condition", "chunk-2-condition"],
+            [0.0, 4.0, 8.0],
+            torch.zeros(1, 13 * 16000),
             None,
             batch_size=1,
             max_gen_len=256,
@@ -758,42 +1804,151 @@ def test_invalid_recoveries_resume_primary_iterator_for_safe_fallback(tokenizer)
             no_eos_is_ok=False,
             prelude_forcing=True,
             overlap_window=DEFAULT_OVERLAP_WINDOW,
-            anomaly_mode="recovery",
+            anomaly_detection=True,
+            recovery=True,
         )
     )
 
     recovery = next(
         item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
     )
-    tail_position = consumption_order.index((1, tail_shift))
-    last_recovery_position = max(
+    assert calls >= 5
+    assert tail_shift not in pulled[1]
+    assert tail_drum not in pulled[1]
+    assert recovery.selected_candidate == "discarded"
+    assert (
+        recovery.selection_reason
+        == "fresh_reanchor_rejected_chunk_discarded"
+    )
+    assert recovery.candidates[-1].name == "fresh_reanchor"
+    assert not recovery.candidates[-1].structural_valid
+
+    assert prompts[4] is None
+    boundary_index = stream.index(ChunkBoundary(4.0, 8.0))
+    next_boundary_index = next(
         index
-        for index, (call_index, _) in enumerate(consumption_order)
-        if call_index in (2, 3)
+        for index, item in enumerate(stream[boundary_index + 1 :], boundary_index + 1)
+        if isinstance(item, ChunkBoundary)
+    )
+    chunk1_tokens = [
+        item
+        for item in stream[boundary_index + 1 : next_boundary_index]
+        if isinstance(item, int)
+    ]
+    assert chunk1_tokens == tokenizer.tie_section_token_ids([])
+    canonical = model._note_events_in_range(chunk1_tokens, 4.0, 4.0, 9.0)
+    assert canonical == []
+
+
+def test_disabling_fresh_reanchor_discards_without_generating_it(tokenizer):
+    """The last-resort re-anchor is a full unprompted chunk on the larger model.
+
+    Turning it off must reach the same discard without paying for it, so the
+    only observable differences are the reason and one fewer generation.
+    """
+    reference_events = [
+        _drum(4.65, 36),
+        _drum(4.70, 38),
+        _drum(4.75, 42),
+        _drum(4.80, 46),
+    ]
+    chunk0 = encode_note_events(reference_events, _MAX_SHIFT_STEPS) + [_EOS]
+    boundary = _INDEX[("shift", 100)]
+    tail_shift = _INDEX[("shift", 120)]
+    tail_drum = _INDEX[("drum", 50)]
+    primary = encode_note_events(
+        [_drum(4.65, 51), _drum(4.70, 52), _drum(4.75, 53), _drum(4.80, 54)],
+        _MAX_SHIFT_STEPS,
+        start_time=4.0,
+    )[1:] + [boundary, tail_shift, tail_drum, _EOS]
+    shifted_missing_eos = encode_note_events(
+        reference_events,
+        _MAX_SHIFT_STEPS,
+        start_time=3.0,
+    )[1:]
+    new_seed_missing_eos = encode_note_events(
+        [_drum(4.65, 55)],
+        _MAX_SHIFT_STEPS,
+        start_time=4.0,
+    )[1:]
+    scripts = [
+        chunk0,
+        primary,
+        shifted_missing_eos,
+        new_seed_missing_eos,
+        [_EOS],
+        [_EOS],
+        [_EOS],
+    ]
+    prompts = []
+    calls = 0
+
+    def generate(prompt=None, **kwargs):
+        nonlocal calls
+        index = calls
+        calls += 1
+        prompts.append(None if prompt is None else prompt[0].tolist())
+        if prompt is not None:
+            yield from (torch.tensor([token]) for token in prompt[0].tolist())
+        for token in scripts[index]:
+            yield torch.tensor([token])
+
+    model = _bare_model(tokenizer)
+    model._model = SimpleNamespace(generate=generate)
+    model._build_conditions = lambda chunk, instrument_group=None: ["shifted-condition"]
+    stream = list(
+        model._generate_token_stream(
+            ["chunk-0-condition", "chunk-1-condition", "chunk-2-condition"],
+            [0.0, 4.0, 8.0],
+            torch.zeros(1, 13 * 16000),
+            None,
+            batch_size=1,
+            max_gen_len=256,
+            use_sampling=False,
+            temperature=1.0,
+            cfg_coef=1.0,
+            no_eos_is_ok=False,
+            prelude_forcing=True,
+            overlap_window=DEFAULT_OVERLAP_WINDOW,
+            anomaly_detection=True,
+            recovery=True,
+            _fresh_reanchor=False,
+        )
     )
 
-    assert calls == 4
-    assert pulled[1][-4:] == [boundary, tail_shift, tail_drum, _EOS]
-    assert tail_position > last_recovery_position
-    assert recovery.selected_candidate == "primary"
-    assert recovery.selection_reason == "recovery_not_better_than_primary"
-    assert [candidate.invalid_reason for candidate in recovery.candidates] == [
-        "missing_eos",
-        "missing_eos",
-        None,
-    ]
-    assert recovery.candidates[-1].emitted_eos
-    assert recovery.candidates[-1].structural_valid
+    recovery = next(
+        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+    )
+    assert recovery.selected_candidate == "discarded"
+    assert recovery.selection_reason == "fresh_reanchor_disabled_chunk_discarded"
+    # The candidate was never requested, so it cannot appear in the diagnostics.
+    assert all(
+        candidate.name != "fresh_reanchor" for candidate in recovery.candidates
+    )
+    # chunk 0, primary, Recovery A, Recovery B, chunk 2 -- and nothing else.
+    # The enabled path inserts a sixth generation for the re-anchor before
+    # chunk 2, and that one generation is the whole cost this flag removes.
+    assert calls == 5
+    # Not a prompt assertion: chunk 2 also generates unprompted here, because
+    # chunk 1 was discarded and left it no prelude to force. The count is the
+    # evidence.
+    assert prompts[1] is not None
 
-    boundary_index = stream.index(ChunkBoundary(4.0, None))
+    boundary_index = stream.index(ChunkBoundary(4.0, 8.0))
+    next_boundary_index = next(
+        index
+        for index, item in enumerate(stream[boundary_index + 1 :], boundary_index + 1)
+        if isinstance(item, ChunkBoundary)
+    )
     chunk1_tokens = [
-        item for item in stream[boundary_index + 1 :] if isinstance(item, int)
+        item
+        for item in stream[boundary_index + 1 : next_boundary_index]
+        if isinstance(item, int)
     ]
-    canonical = model._note_events_in_range(chunk1_tokens, 4.0, 4.0, 9.0)
-    assert _drum(5.20, 50) in canonical
+    assert chunk1_tokens == tokenizer.tie_section_token_ids([])
 
 
-def test_all_missing_eos_primary_fallback_respects_strict_mode(tokenizer):
+def test_all_missing_eos_discards_chunk_in_both_eos_modes(tokenizer):
     reference_events = [
         _drum(4.65, 36),
         _drum(4.70, 38),
@@ -819,16 +1974,22 @@ def test_all_missing_eos_primary_fallback_respects_strict_mode(tokenizer):
         _MAX_SHIFT_STEPS,
         start_time=4.0,
     )[1:]
+    fresh_without_eos = encode_note_events(
+        [_drum(4.65, 56)],
+        _MAX_SHIFT_STEPS,
+        start_time=4.0,
+    )
     scripts = [
         chunk0,
         primary_without_eos,
         shifted_without_eos,
         new_seed_without_eos,
+        fresh_without_eos,
     ]
 
     def run(no_eos_is_ok):
         calls = 0
-        pulled = [[], [], [], []]
+        pulled = [[] for _ in scripts]
 
         def generate(prompt=None, **kwargs):
             nonlocal calls
@@ -859,31 +2020,25 @@ def test_all_missing_eos_primary_fallback_respects_strict_mode(tokenizer):
                 no_eos_is_ok=no_eos_is_ok,
                 prelude_forcing=True,
                 overlap_window=DEFAULT_OVERLAP_WINDOW,
-                anomaly_mode="recovery",
+                anomaly_detection=True,
+                recovery=True,
             )
         )
         return stream, calls, pulled
 
-    with pytest.warns(RuntimeWarning, match="did not emit EOS"):
-        stream, calls, pulled = run(True)
-
-    recovery = next(
-        item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
-    )
-    assert calls == 4
-    assert pulled[1][-2:] == [tail_shift, tail_drum]
-    assert recovery.selected_candidate == "primary"
-    assert recovery.selection_reason == "recovery_not_better_than_primary"
-    assert [candidate.invalid_reason for candidate in recovery.candidates] == [
-        "missing_eos",
-        "missing_eos",
-        None,
-    ]
-    assert not recovery.candidates[-1].emitted_eos
-    assert recovery.candidates[-1].structural_valid
-
-    with pytest.raises(RuntimeError, match="no valid candidate"):
-        run(False)
+    for no_eos_is_ok in (True, False):
+        stream, calls, pulled = run(no_eos_is_ok)
+        recovery = next(
+            item for item in stream if isinstance(item, RecoveryDiagnosticsEvent)
+        )
+        assert calls == 5
+        assert tail_shift not in pulled[1]
+        assert tail_drum not in pulled[1]
+        assert recovery.selected_candidate == "discarded"
+        assert all(
+            not candidate.structural_valid for candidate in recovery.candidates
+        )
+        assert recovery.candidates[-1].name == "fresh_reanchor"
 
 
 @pytest.mark.parametrize(
@@ -1116,11 +2271,11 @@ def test_transcribe_uses_four_second_seek_layout(tokenizer):
 
         def _generate_token_stream(self, conditions, seek_times, *args, **kwargs):
             captured["seek_times"] = seek_times
-            captured["conditions"] = len(conditions)
+            captured["conditions"] = conditions
             return iter(())
 
     list(TranscriptionModel.transcribe(Fake(), "unused.wav"))
-    assert captured == {"seek_times": [0.0, 4.0, 8.0], "conditions": 3}
+    assert captured == {"seek_times": [0.0, 4.0, 8.0], "conditions": None}
 
 
 def test_transcribe_accepts_replay_and_minimum_verification_durations(tokenizer):
@@ -1216,16 +2371,17 @@ def test_canonical_ownership_assigns_boundary_event_to_next_chunk(tokenizer):
     assert starts[0].start_time == 4.0
 
 
-def test_prompt_length_falls_back_to_tie_then_no_forcing(tokenizer, caplog):
+def test_prompt_budget_keeps_newest_complete_event_then_no_forcing(tokenizer, caplog):
     model = _bare_model(tokenizer)
     previous = encode_note_events(
         [_note(4.0 + index / 100, 40 + index) for index in range(12)],
         _MAX_SHIFT_STEPS,
     )
-    tie_only = tokenizer.tie_section_token_ids([])
-    assert (
-        model._forcing_prompt_ids([], previous, 0.0, 4.0, DEFAULT_OVERLAP_WINDOW, 6, 1)
-        == tie_only
+    prompt = model._forcing_prompt_ids(
+        [], previous, 0.0, 4.0, DEFAULT_OVERLAP_WINDOW, 6, 1
+    )
+    assert prompt == tokenizer.overlap_prompt_token_ids(
+        [], [_note(4.11, 51)], 4.0
     )
 
     many_open = [(program, 60) for program in range(20)]
@@ -1235,5 +2391,24 @@ def test_prompt_length_falls_back_to_tie_then_no_forcing(tokenizer, caplog):
         )
         == []
     )
-    assert "using tie-only forcing" in caplog.text
+    assert "dropped 11 oldest replay events" in caplog.text
     assert "generating without forcing" in caplog.text
+
+
+def test_prompt_plan_preserves_replay_beyond_largest_bucket(tokenizer):
+    ties = [(0, 60), (0, 64)]
+    replay = [
+        _note(4.0 + index / 200, 40 + index % 40)
+        for index in range(100)
+    ]
+
+    plan = overlap_runtime.plan_prompt(tokenizer, ties, replay, 4.0, 256)
+
+    assert plan.padded_tokens == len(plan.prompt_ids)
+    assert len(plan.prompt_ids) > 96
+    assert plan.open_note_count == 2
+    assert plan.dropped_event_count == 0
+    assert plan.retained_event_count + plan.dropped_event_count == len(replay)
+    assert list(plan.prompt_ids[: len(tokenizer.tie_section_token_ids(ties))]) == (
+        tokenizer.tie_section_token_ids(ties)
+    )

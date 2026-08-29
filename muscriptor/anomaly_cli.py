@@ -46,9 +46,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--dtype")
     parser.add_argument("--instruments")
     parser.add_argument("--recovery-seed", type=int, default=0)
-    parser.add_argument(
-        "--mode", choices=("diagnostics", "recovery"), default="recovery"
-    )
+    parser.add_argument("--disable-overlap-detection", action="store_true")
+    parser.add_argument("--disable-recovery", action="store_true")
     parser.add_argument("--output", type=Path)
     return parser
 
@@ -89,7 +88,9 @@ def main() -> None:
     events = model.transcribe(
         args.audio,
         instruments=_instrument_names(args.instruments),
-        anomaly_mode=args.mode,
+        anomaly_detection=True,
+        overlap_detection=not args.disable_overlap_detection,
+        recovery=not args.disable_recovery,
         recovery_seed=args.recovery_seed,
     )
     _write_records(

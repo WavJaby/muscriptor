@@ -3,9 +3,116 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 from muscriptor.overlap import OverlapMatch, OverlapWindow, match_note_events
 from muscriptor.tokenizer.notes import DRUM_PROGRAM, NoteEvent
+
+_PROMPT_TOKEN_BUCKETS = (16, 32, 64, 96)
+
+
+@dataclass(frozen=True)
+class PromptPlan:
+    """A semantic prompt fitted to a stable generation tensor shape."""
+
+    prompt_ids: tuple[int, ...]
+    padded_tokens: int
+    retained_event_count: int
+    dropped_event_count: int
+    open_note_count: int
+
+
+def plan_prompt(
+    tokenizer,
+    open_keys: list[tuple[int, int]],
+    replay: list[NoteEvent],
+    seek: float,
+    max_gen_len: int,
+) -> PromptPlan:
+    """Keep complete replay events within the model's hard token budget."""
+    generation_limit = max(0, max_gen_len - 1)
+    tie_only = tokenizer.tie_section_token_ids(open_keys)
+    if len(tie_only) > generation_limit:
+        return PromptPlan((), 0, 0, len(replay), len(open_keys))
+
+    budget = generation_limit
+    retained = list(replay)
+    prompt_ids = tokenizer.overlap_prompt_token_ids(open_keys, retained, seek)
+    while retained and len(prompt_ids) > budget:
+        retained.pop(0)
+        prompt_ids = tokenizer.overlap_prompt_token_ids(open_keys, retained, seek)
+    if len(prompt_ids) > generation_limit:
+        prompt_ids = tie_only
+        retained = []
+
+    actual_tokens = len(prompt_ids)
+    padded_tokens = next(
+        (
+            bucket
+            for bucket in _PROMPT_TOKEN_BUCKETS
+            if actual_tokens <= bucket <= generation_limit
+        ),
+        actual_tokens,
+    )
+    return PromptPlan(
+        prompt_ids=tuple(prompt_ids),
+        padded_tokens=padded_tokens,
+        retained_event_count=len(retained),
+        dropped_event_count=len(replay) - len(retained),
+        open_note_count=len(open_keys),
+    )
+
+
+def forcing_prompt_plan(
+    model,
+    open_keys: list[tuple[int, int]],
+    previous_tokens: list[int],
+    previous_seek: float,
+    seek: float,
+    overlap_window: OverlapWindow | None,
+    max_gen_len: int,
+    chunk_index: int,
+    stderr_logger: logging.Logger | None = None,
+) -> PromptPlan:
+    if overlap_window is None and not open_keys:
+        return PromptPlan((), 0, 0, 0, 0)
+    replay = (
+        []
+        if overlap_window is None
+        else note_events_in_range(
+            model,
+            previous_tokens,
+            previous_seek,
+            seek,
+            seek + overlap_window.replay_seconds,
+        )
+    )
+    plan = plan_prompt(model._tokenizer, open_keys, replay, seek, max_gen_len)
+    logger = stderr_logger or logging.getLogger("muscriptor.stderr")
+    if plan.dropped_event_count:
+        logger.warning(
+            "chunk %s (seek=%.1fs): dropped %s oldest replay events to fit "
+            "the %s-token generation budget",
+            chunk_index,
+            seek,
+            plan.dropped_event_count,
+            plan.padded_tokens,
+        )
+        if plan.retained_event_count == 0:
+            logger.warning(
+                "chunk %s (seek=%.1fs): using tie-only forcing",
+                chunk_index,
+                seek,
+            )
+    if not plan.prompt_ids and open_keys:
+        logger.warning(
+            "chunk %s (seek=%.1fs): tie prompt exceeds the %s-token "
+            "generation budget; generating without forcing",
+            chunk_index,
+            seek,
+            max_gen_len,
+        )
+    return plan
 
 
 def forcing_prompt_ids(
@@ -19,42 +126,41 @@ def forcing_prompt_ids(
     chunk_index: int,
     stderr_logger: logging.Logger | None = None,
 ) -> list[int]:
-    if overlap_window is None:
-        prompt_ids = model._tokenizer.tie_section_token_ids(open_keys)
-    else:
-        replay = note_events_in_range(
+    return list(
+        forcing_prompt_plan(
             model,
+            open_keys,
             previous_tokens,
             previous_seek,
             seek,
-            seek + overlap_window.replay_seconds,
-        )
-        prompt_ids = model._tokenizer.overlap_prompt_token_ids(open_keys, replay, seek)
-
-    max_prompt = max_gen_len - 1
-    if len(prompt_ids) <= max_prompt:
-        return prompt_ids
-    tie_only = model._tokenizer.tie_section_token_ids(open_keys)
-    logger = stderr_logger or logging.getLogger("muscriptor.stderr")
-    if len(tie_only) <= max_prompt:
-        logger.warning(
-            "chunk %s (seek=%.1fs): overlap prompt has %s tokens and exceeds "
-            "the %s-token generation budget; using tie-only forcing",
-            chunk_index,
-            seek,
-            len(prompt_ids),
+            overlap_window,
             max_gen_len,
-        )
-        return tie_only
-    logger.warning(
-        "chunk %s (seek=%.1fs): tie prompt has %s tokens and exceeds the "
-        "%s-token generation budget; generating without forcing",
-        chunk_index,
-        seek,
-        len(tie_only),
-        max_gen_len,
+            chunk_index,
+            stderr_logger,
+        ).prompt_ids
     )
-    return []
+
+
+def has_continuity_evidence(
+    model,
+    reference_tokens: list[int],
+    reference_seek: float,
+    seek: float,
+    overlap_window: OverlapWindow,
+) -> bool:
+    """Return whether a previous chunk can inform this overlap boundary."""
+    end = seek + overlap_window.overlap_seconds
+    return bool(
+        note_events_in_range(
+            model,
+            reference_tokens,
+            reference_seek,
+            seek,
+            end,
+        )
+        or open_keys_at(model, reference_tokens, reference_seek, seek)
+        or open_keys_at(model, reference_tokens, reference_seek, end)
+    )
 
 
 def note_events_in_range(

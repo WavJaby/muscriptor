@@ -6,11 +6,16 @@ to `decode_model_tokens` — exercising the streaming decoder end to end without
 a model or audio.
 """
 
+import pytest
 from muscriptor.events import (
     ChunkBoundary,
     NoteEndEvent,
     NoteStartEvent,
     decode_model_tokens,
+)
+from muscriptor.generation_batch import (
+    GenerationControlRequest,
+    GenerationControlResult,
 )
 from muscriptor.tokenizer.notes import (
     MINIMUM_NOTE_DURATION_SEC,
@@ -18,6 +23,7 @@ from muscriptor.tokenizer.notes import (
     TieNoteEvent,
     build_event_vocab,
 )
+
 from tests.encode_helpers import encode_note_events
 
 # Match the model's shift range so within-chunk shifts (up to ~500 ticks) encode.
@@ -60,6 +66,22 @@ def _decode(*chunks) -> list[NoteStartEvent | NoteEndEvent]:
             )
 
     return list(decode_model_tokens(stream(), _VOCAB, _instr))
+
+
+def test_generation_control_request_round_trips_through_decoder():
+    handle = object()
+    request = GenerationControlRequest(handle, "discard")
+    acknowledgement = GenerationControlResult(discarded=True)
+
+    def stream():
+        response = yield request
+        assert response is acknowledgement
+
+    decoded = decode_model_tokens(stream(), _VOCAB, _instr)
+
+    assert next(decoded) is request
+    with pytest.raises(StopIteration):
+        decoded.send(acknowledgement)
 
 
 # ---------------------------------------------------------------------------
