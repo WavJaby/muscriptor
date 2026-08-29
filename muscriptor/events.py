@@ -315,7 +315,7 @@ def decode_model_tokens(
         from muscriptor.recovery_runtime import (
             FirstChunkBootstrapEvent,
             RecoveryCandidateGroupRequest,
-            RecoveryCandidateRequest,
+            RecoveryCandidateSpec,
         )
 
         if isinstance(
@@ -323,7 +323,7 @@ def decode_model_tokens(
             (
                 GenerationRequest,
                 GenerationControlRequest,
-                RecoveryCandidateRequest,
+                RecoveryCandidateSpec,
                 RecoveryCandidateGroupRequest,
             ),
         ):

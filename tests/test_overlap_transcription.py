@@ -30,9 +30,10 @@ from muscriptor.overlap import (
 from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.recovery_runtime import (
     RecoveryCandidateGroupRequest,
-    RecoveryCandidateRequest,
     RecoveryCandidateResult,
+    RecoveryCandidateSpec,
     _ShiftMarginCollector,
+    checkpoint_shift_tokens,
     run_recovery_candidate,
     run_recovery_candidates,
 )
@@ -62,6 +63,45 @@ def _drum(time: float, pitch: int) -> NoteEvent:
 
 def _rows(tokens: list[int]) -> list[list[int]]:
     return [[token] for token in tokens]
+
+
+def _candidate_spec(
+    tokenizer,
+    *,
+    candidate_name,
+    condition,
+    prompt_ids=(),
+    forbidden_token_ids=(),
+    max_gen_len=256,
+    use_sampling=False,
+    temperature=1.0,
+    cfg_coef=1.0,
+    guard_config=None,
+    verify_shift_value=None,
+    **spec_kwargs,
+):
+    """Build one candidate the way production does: a plain GenerationRequest
+    inside the routing envelope, checkpoint derived by the shared helper."""
+    vocab = tuple(tokenizer._vocab)
+    checkpoint = checkpoint_shift_tokens(vocab, verify_shift_value)
+    return RecoveryCandidateSpec(
+        candidate_name=candidate_name,
+        request=GenerationRequest(
+            condition=condition,
+            prompt_ids=tuple(prompt_ids),
+            forbidden_token_ids=tuple(forbidden_token_ids),
+            max_gen_len=max_gen_len,
+            use_sampling=use_sampling,
+            temperature=temperature,
+            cfg_coef=cfg_coef,
+            eos_id=tokenizer.eos_id,
+            checkpoint_token_ids=checkpoint,
+            guard_config=guard_config,
+            guard_vocab=vocab,
+        ),
+        expected_frame_rate=tokenizer.frame_rate,
+        **spec_kwargs,
+    )
 
 
 def _bare_model(tokenizer: MT3Tokenizer) -> TranscriptionModel:
@@ -314,7 +354,7 @@ def test_deferred_fresh_reanchor_is_standalone_larger_model_request(tokenizer):
     )
     item = stream.send(group_results)
     discarded_handles = []
-    while not isinstance(item, RecoveryCandidateRequest):
+    while not isinstance(item, RecoveryCandidateSpec):
         if isinstance(item, GenerationControlRequest):
             assert item.action == "discard"
             discarded_handles.append(item.resident_handle)
@@ -326,11 +366,11 @@ def test_deferred_fresh_reanchor_is_standalone_larger_model_request(tokenizer):
     assert request.candidate_name == "fresh_reanchor"
     assert request.target_model == "large"
     assert request.prompt_ids == ()
-    assert request.verify_shift_value is None
+    assert request.request.checkpoint_token_ids == ()
     assert request.recovery_group_claim is None
     assert not request.requires_dependency_credit
-    assert request.guard_config is not None
-    assert request.guard_config.role == "fresh"
+    assert request.request.guard_config is not None
+    assert request.request.guard_config.role == "fresh"
 
     remaining = [
         stream.send(
@@ -397,7 +437,9 @@ def _drive_deferred_policy(
         request.candidate_name: (
             *request.prompt_ids,
             *tokenizer.tie_section_token_ids([]),
-            _INDEX[("shift", request.verify_shift_value)],
+            # The first checkpoint token IS the shift at the verification
+            # boundary -- the same derivation production pauses on.
+            request.request.checkpoint_token_ids[0],
         )
         for request in item.requests
     }
@@ -474,7 +516,7 @@ def _drive_deferred_policy(
                 )
             )
             continue
-        if isinstance(item, (RecoveryCandidateRequest, RecoveryDiagnosticsEvent)):
+        if isinstance(item, (RecoveryCandidateSpec, RecoveryDiagnosticsEvent)):
             if return_stream:
                 return controls, item, stream
             return controls, item
@@ -501,10 +543,13 @@ def test_checkpoint_policy_resumes_only_checkpoint_winner(tokenizer, monkeypatch
     assert terminal.selected_candidate == "secondary_model"
 
 
-def test_checkpoint_policy_does_not_backtrack_after_winner_failure(
+def test_checkpoint_winner_failure_without_a_scored_loser_does_not_backtrack(
     tokenizer,
     monkeypatch,
 ):
+    """Fallback needs a loser the checkpoint ranking could have ranked: a
+    candidate whose verification never produced a score cannot be preferred
+    over anything, so a failed winner still ends at fresh/frontier here."""
     monkeypatch.setattr(
         recovery_runtime,
         "select_checkpoint_candidate",
@@ -520,8 +565,55 @@ def test_checkpoint_policy_does_not_backtrack_after_winner_failure(
         ("resume", "secondary_model"),
         ("discard", "shifted_replay"),
     ]
-    assert isinstance(terminal, RecoveryCandidateRequest)
+    assert isinstance(terminal, RecoveryCandidateSpec)
     assert terminal.candidate_name == "fresh_reanchor"
+
+
+def test_checkpoint_winner_failure_resumes_the_standing_loser(
+    tokenizer,
+    monkeypatch,
+):
+    """The loser's paused KV is kept through the winner's continuation, so a
+    winner whose completed chunk fails hands the chunk to the next
+    checkpoint-eligible candidate instead of a frontier prefix or a discard.
+    Owner-directed 2026-08-29; the pool it recovers measured at 57 discarded
+    + 23 frontier of 2053 decisions."""
+    from muscriptor.overlap import OverlapMatch
+
+    monkeypatch.setattr(
+        recovery_runtime,
+        "select_checkpoint_candidate",
+        lambda _primary, recoveries: recoveries[1],
+    )
+    scored = OverlapMatch(
+        reference_events=4,
+        candidate_events=4,
+        matched_events=4,
+        precision=1.0,
+        recall=1.0,
+        f1=1.0,
+        informative=True,
+        score=0.9,
+        comparable_evidence=4,
+        reliability="high",
+    )
+    monkeypatch.setattr(
+        overlap_runtime,
+        "match_verification",
+        lambda *args, **kwargs: scored,
+    )
+    controls, terminal = _drive_deferred_policy(
+        tokenizer,
+        "checkpoint",
+        trust_secondary=False,
+    )
+
+    assert controls == [
+        ("resume", "secondary_model"),
+        ("resume", "shifted_replay"),
+    ]
+    assert isinstance(terminal, RecoveryDiagnosticsEvent)
+    assert terminal.selected_candidate == "shifted_replay"
 
 
 def test_checkpoint_failure_retains_only_typed_safe_frontier(tokenizer, monkeypatch):
@@ -617,7 +709,7 @@ def test_completed_quality_resumes_shifted_only_after_untrusted_medium(tokenizer
         ("resume", "secondary_model"),
         ("resume", "shifted_replay"),
     ]
-    assert isinstance(terminal, RecoveryCandidateRequest)
+    assert isinstance(terminal, RecoveryCandidateSpec)
     assert terminal.candidate_name == "fresh_reanchor"
 
 
@@ -890,18 +982,12 @@ def test_recovery_candidate_helper_returns_only_completed_plain_data(tokenizer):
         yield torch.tensor([_EOS])
 
     model._model = SimpleNamespace(generate=generate)
-    request = RecoveryCandidateRequest(
+    request = _candidate_spec(
+        tokenizer,
         candidate_name="secondary_model",
         condition=("cpu", "drums"),
         prompt_ids=prompt_ids,
         forbidden_token_ids=(12, 13),
-        max_gen_len=256,
-        use_sampling=False,
-        temperature=1.0,
-        cfg_coef=1.0,
-        expected_eos_id=tokenizer.eos_id,
-        expected_frame_rate=tokenizer.frame_rate,
-        expected_vocab=tuple(tokenizer._vocab),
     )
 
     result = run_recovery_candidate(model, request)
@@ -923,24 +1009,19 @@ def test_recovery_candidate_helper_returns_only_completed_plain_data(tokenizer):
 def test_recovery_session_key_ignores_per_row_guard_roles(
     tokenizer,
 ):
-    request = RecoveryCandidateRequest(
+    request = _candidate_spec(
+        tokenizer,
         candidate_name="bootstrap",
         condition="condition",
-        prompt_ids=(),
-        forbidden_token_ids=(),
-        max_gen_len=256,
-        use_sampling=False,
-        temperature=1.0,
-        cfg_coef=1.0,
-        expected_eos_id=tokenizer.eos_id,
-        expected_frame_rate=tokenizer.frame_rate,
-        expected_vocab=tuple(tokenizer._vocab),
         guard_config=GenerationGuardConfig(mode="recovery", role="primary"),
     )
     candidate = dataclasses.replace(
         request,
         candidate_name="secondary_model",
-        guard_config=GenerationGuardConfig(mode="recovery", role="recovery"),
+        request=dataclasses.replace(
+            request.request,
+            guard_config=GenerationGuardConfig(mode="recovery", role="recovery"),
+        ),
     )
 
     assert request.session_compatibility_key == candidate.session_compatibility_key
@@ -964,18 +1045,12 @@ def test_secondary_candidates_share_one_generation_with_per_row_constraints(
     model._model = SimpleNamespace(generate=generate)
 
     def request(level, instrument, forbidden):
-        return RecoveryCandidateRequest(
+        return _candidate_spec(
+            tokenizer,
             candidate_name="secondary_model",
             condition=(pytest.approx(level), instrument),
             prompt_ids=prompt_ids,
             forbidden_token_ids=forbidden,
-            max_gen_len=256,
-            use_sampling=False,
-            temperature=1.0,
-            cfg_coef=1.0,
-            expected_eos_id=tokenizer.eos_id,
-            expected_frame_rate=tokenizer.frame_rate,
-            expected_vocab=tuple(tokenizer._vocab),
         )
 
     results = run_recovery_candidates(
@@ -1286,7 +1361,7 @@ def test_deferred_bootstrap_declares_maximum_recovery_claim(tokenizer):
 
     request = next(stream)
 
-    assert isinstance(request, RecoveryCandidateRequest)
+    assert isinstance(request, RecoveryCandidateSpec)
     assert request.candidate_name == "bootstrap"
     assert request.recovery_group_claim is not None
     assert tuple(

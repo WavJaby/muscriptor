@@ -30,7 +30,6 @@ from muscriptor.generation_anomaly import (
     MonitorSummary,
 )
 from muscriptor.generation_batch import (
-    MAX_KV_CAPACITY,
     GenerationControlRequest,
     GenerationControlResult,
     GenerationRequest,
@@ -80,9 +79,39 @@ _SAMPLE_RATE = 16000
 _SEGMENT_DURATION = 5.0
 
 
+def checkpoint_shift_tokens(
+    vocab: tuple[Event, ...] | list[Event],
+    minimum_shift: int | None,
+) -> tuple[int, ...]:
+    """Token ids of every shift event at or past `minimum_shift`.
+
+    The one derivation of a checkpoint boundary, shared by the primary chunk
+    and every recovery candidate. None = no checkpoint."""
+    if minimum_shift is None:
+        return ()
+    return tuple(
+        token
+        for token, event in enumerate(vocab)
+        if event.type == "shift" and event.value >= minimum_shift
+    )
+
+
 @dataclass(frozen=True)
-class RecoveryCandidateRequest:
-    """Model-independent input for one scheduler-owned recovery candidate."""
+class RecoveryCandidateSpec:
+    """One recovery candidate: a plain `GenerationRequest` plus its envelope.
+
+    Generation semantics live only on `request` -- the same type, checkpoint
+    derivation (`checkpoint_shift_tokens`) and scheduler protocol the primary
+    chunk uses. The envelope is what actually differs between a candidate and
+    a primary chunk: where it runs (`target_model` / `model_role`) and how the
+    completed row is validated (`candidate_name`, the frame-rate check, margin
+    collection). The scheduler-facing properties delegate, so a spec submits
+    exactly like the request it carries.
+    Replaces `RecoveryCandidateRequest`, which duplicated fourteen request
+    fields and six property implementations under second names
+    (`expected_vocab` = `guard_vocab`, `expected_eos_id` = `eos_id`,
+    `verify_shift_value` -> `checkpoint_token_ids`).
+    """
 
     candidate_name: Literal[
         "shifted_replay",
@@ -91,81 +120,63 @@ class RecoveryCandidateRequest:
         "bootstrap",
         "fresh_reanchor",
     ]
-    condition: ConditioningAttributes
-    prompt_ids: tuple[int, ...]
-    forbidden_token_ids: tuple[int, ...]
-    max_gen_len: int
-    use_sampling: bool
-    temperature: float
-    cfg_coef: float
-    expected_eos_id: int
+    request: GenerationRequest
     expected_frame_rate: int
-    expected_vocab: tuple[Event, ...]
-    verify_shift_value: int | None = None
-    prompt_bucket: int | None = None
-    sampling_seed: int | None = None
-    trace_collector: ModelTraceCollector | None = None
-    trace_context: tuple[object, ...] = ()
     target_model: str | None = None
     model_role: Literal["primary", "recovery"] = "recovery"
     collect_shift_margins: bool = False
-    guard_config: GenerationGuardConfig | None = None
-    recovery_group_claim: RecoveryGroupClaim | None = None
+
+    # -- BatchSubmission.item protocol, delegated ------------------------
+    @property
+    def condition(self) -> ConditioningAttributes:
+        return self.request.condition
 
     @property
-    def padded_prompt_length(self) -> int:
-        return self.prompt_bucket or len(self.prompt_ids)
+    def cfg_coef(self) -> float:
+        return self.request.cfg_coef
+
+    @property
+    def prompt_ids(self) -> tuple[int, ...]:
+        return self.request.prompt_ids
+
+    @property
+    def use_sampling(self) -> bool:
+        return self.request.use_sampling
+
+    @property
+    def recovery_group_claim(self) -> RecoveryGroupClaim | None:
+        return self.request.recovery_group_claim
 
     @property
     def prefill_token_budget(self) -> int:
-        return 384 + self.padded_prompt_length
+        return self.request.prefill_token_budget
 
     @property
     def remaining_decode_token_budget(self) -> int:
-        return max(0, self.max_gen_len - len(self.prompt_ids))
+        return self.request.remaining_decode_token_budget
 
     @property
     def requires_dependency_credit(self) -> bool:
-        """Whether this candidate can pause at verification or guard output."""
-        return self.verify_shift_value is not None or (
-            self.guard_config is not None
-            and self.guard_config.mode == "recovery"
-            and self.guard_config.role != "fresh"
-        ) or self.recovery_group_claim is not None
+        return self.request.requires_dependency_credit
 
     @property
     def initial_kv_capacity_bucket(self) -> int:
-        return MAX_KV_CAPACITY
+        return self.request.initial_kv_capacity_bucket
 
     @property
     def session_compatibility_key(self) -> tuple[object, ...]:
-        return (
-            self.temperature,
-            self.cfg_coef,
-            self.expected_eos_id,
-            1,
-        )
+        return self.request.session_compatibility_key
 
     @property
     def compatibility_key(self) -> tuple[object, ...]:
-        return (
-            self.max_gen_len,
-            self.temperature,
-            self.cfg_coef,
-            self.expected_eos_id,
-            self.expected_frame_rate,
-            self.expected_vocab,
-            self.use_sampling,
-            self.sampling_seed if self.use_sampling else None,
-            self.guard_config,
-        )
+        return self.request.compatibility_key
 
 
 @dataclass(frozen=True)
 class RecoveryCandidateGroupRequest:
     """Independent recovery candidates submitted together to the scheduler."""
 
-    requests: tuple[RecoveryCandidateRequest, ...]
+    requests: tuple[RecoveryCandidateSpec, ...]
     parent_resident_handle: object | None = None
 
     def __post_init__(self) -> None:
@@ -198,7 +209,7 @@ class RecoveryCandidateResult:
 class _VerificationCandidateState:
     """One verification candidate from generation through final ownership."""
 
-    request: RecoveryCandidateRequest
+    request: RecoveryCandidateSpec
     origin: float
     tokens: list[int]
     evaluation_tokens: list[int]
@@ -326,12 +337,12 @@ def _candidate_checkpoint_prefix(
 ) -> tuple[list[int], bool]:
     """Return the prefix used for verification and whether it reached it.
 
-    The old streamed recovery path stopped candidate inspection at the first
-    shift covering the verification window, then resumed only the selected
-    candidate.  Scheduler-owned generation now runs each row to EOS, so the
-    same checkpoint boundary must be reconstructed from the completed row
-    before scoring it.  This keeps admission/selection independent of tokens
-    generated after the evidence window.
+    A candidate normally pauses AT the checkpoint (its request carries
+    `checkpoint_shift_tokens`), so this is usually the whole row. It still
+    reconstructs the boundary from the tokens rather than trusting the pause:
+    a row can end before its checkpoint (EOS inside the verification window),
+    and scoring must stay independent of anything past the evidence window
+    either way.
     """
     for index, token in enumerate(tokens):
         if 0 <= token < len(vocab):
@@ -438,7 +449,7 @@ class _ShiftMarginCollector:
 
 def run_recovery_candidate(
     model: TranscriptionModel,
-    request: RecoveryCandidateRequest,
+    request: RecoveryCandidateSpec,
     *,
     stdout_logger: logging.Logger | None = None,
 ) -> RecoveryCandidateResult:
@@ -452,7 +463,7 @@ def run_recovery_candidate(
 
 def run_recovery_candidates(
     model: TranscriptionModel,
-    requests: tuple[RecoveryCandidateRequest, ...],
+    requests: tuple[RecoveryCandidateSpec, ...],
     *,
     stdout_logger: logging.Logger | None = None,
 ) -> tuple[RecoveryCandidateResult, ...]:
@@ -473,23 +484,29 @@ def run_recovery_candidates(
 
 def prepare_recovery_candidates(
     model: TranscriptionModel,
-    requests: tuple[RecoveryCandidateRequest, ...],
+    requests: tuple[RecoveryCandidateSpec, ...],
 ) -> tuple[PreparedRecoveryCandidate, ...]:
-    """Build model-native requests shared by dense and continuous runtimes."""
+    """Validate specs against the executing model and bind margin collection.
+
+    The generation request arrives fully built (the spec's whole point); what
+    happens here is what genuinely needs the executing model: the tokenizer
+    compatibility gate -- a recovery model must share the primary's vocab,
+    eos and frame rate -- and the name of the model that actually ran it."""
     if not requests:
         return ()
     tokenizer = model._tokenizer
-    first = requests[0]
+    first = requests[0].request
     compatibility = (
         first.max_gen_len,
         first.temperature,
         first.cfg_coef,
     )
-    for request in requests:
+    for spec in requests:
+        request = spec.request
         if (
-            tokenizer.eos_id != request.expected_eos_id
-            or tokenizer.frame_rate != request.expected_frame_rate
-            or tuple(tokenizer._vocab) != request.expected_vocab
+            tokenizer.eos_id != request.eos_id
+            or tokenizer.frame_rate != spec.expected_frame_rate
+            or tuple(tokenizer._vocab) != request.guard_vocab
         ):
             raise ValueError("recovery tokenizer is incompatible with primary")
         if (
@@ -500,62 +517,30 @@ def prepare_recovery_candidates(
             raise ValueError(
                 "recovery batch rows require matching generation settings"
             )
-    margin_collectors = [
-        _ShiftMarginCollector(
-            request.expected_vocab,
-            request.trace_collector,
-        )
-        if request.collect_shift_margins
-        else request.trace_collector
-        for request in requests
-    ]
     model_name = getattr(model, "_model_name", "secondary")
-    return tuple(
-        PreparedRecoveryCandidate(
-            request=GenerationRequest(
-                condition=request.condition,
-                prompt_ids=request.prompt_ids,
-                forbidden_token_ids=request.forbidden_token_ids,
-                max_gen_len=request.max_gen_len,
-                use_sampling=request.use_sampling,
-                temperature=request.temperature,
-                cfg_coef=request.cfg_coef,
-                eos_id=request.expected_eos_id,
-                prompt_bucket=request.prompt_bucket,
-                trace_collector=collector,
-                trace_context=request.trace_context,
-                sampling_seed=request.sampling_seed,
-                checkpoint_token_ids=tuple(
-                    token
-                    for token, event in enumerate(request.expected_vocab)
-                    if request.verify_shift_value is not None
-                    and event.type == "shift"
-                    and event.value >= request.verify_shift_value
-                ),
-                guard_config=request.guard_config,
-                guard_vocab=request.expected_vocab,
-                temporal_grammar=TemporalGrammarConfig.from_vocab(
-                    request.expected_vocab,
-                    request.prompt_ids,
-                    tuple(
-                        token
-                        for token, event in enumerate(request.expected_vocab)
-                        if request.verify_shift_value is not None
-                        and event.type == "shift"
-                        and event.value >= request.verify_shift_value
-                    ),
-                ),
-            ),
-            candidate_name=request.candidate_name,
-            model_name=model_name,
-            margin_collector=(
-                collector if isinstance(collector, _ShiftMarginCollector) else None
-            ),
+    prepared = []
+    for spec in requests:
+        collector = (
+            _ShiftMarginCollector(
+                spec.request.guard_vocab,
+                spec.request.trace_collector,
+            )
+            if spec.collect_shift_margins
+            else None
         )
-        for request, collector in zip(
-                requests, margin_collectors, strict=True
+        prepared.append(
+            PreparedRecoveryCandidate(
+                request=(
+                    replace(spec.request, trace_collector=collector)
+                    if collector is not None
+                    else spec.request
+                ),
+                candidate_name=spec.candidate_name,
+                model_name=model_name,
+                margin_collector=collector,
+            )
         )
-    )
+    return tuple(prepared)
 
 
 def complete_recovery_candidate(
@@ -623,7 +608,7 @@ def forcing_stream(
     | RecoveryDiagnosticsEvent
     | GenerationRequest
     | GenerationControlRequest
-    | RecoveryCandidateRequest
+    | RecoveryCandidateSpec
 ]:
     """Generate sequential chunks with tie/overlap teacher forcing."""
     if recovery_selection not in {"checkpoint", "completed_quality"}:
@@ -776,42 +761,50 @@ def forcing_stream(
         primary_guard_findings: tuple[GuardFinding, ...] = ()
         deferred_primary_handle: object | None = None
         if defer_generation and chunk_index == 0 and first_chunk_model is not None:
-            bootstrap_result = yield RecoveryCandidateRequest(
+            vocab = tuple(self._tokenizer._vocab)
+            bootstrap_result = yield RecoveryCandidateSpec(
                 candidate_name="bootstrap",
-                condition=condition,
-                prompt_ids=tuple(prompt_ids),
-                forbidden_token_ids=(
-                    tuple(int(token) for token in forbidden_tokens.tolist())
-                    if forbidden_tokens is not None
-                    else ()
+                request=GenerationRequest(
+                    condition=condition,
+                    prompt_ids=tuple(prompt_ids),
+                    forbidden_token_ids=(
+                        tuple(int(token) for token in forbidden_tokens.tolist())
+                        if forbidden_tokens is not None
+                        else ()
+                    ),
+                    max_gen_len=max_gen_len,
+                    use_sampling=False,
+                    temperature=temperature,
+                    cfg_coef=cfg_coef,
+                    eos_id=eos_id,
+                    prompt_bucket=prompt_plan.padded_tokens,
+                    trace_collector=trace_collector,
+                    trace_context=(
+                        *trace_context_prefix, "bootstrap", chunk_index
+                    ),
+                    guard_config=primary_guard,
+                    guard_vocab=vocab,
+                    temporal_grammar=TemporalGrammarConfig.from_vocab(
+                        vocab, tuple(prompt_ids), ()
+                    ),
+                    recovery_group_claim=(
+                        RecoveryGroupClaim(
+                            (
+                                RecoveryClaimMember(
+                                    "primary",
+                                    getattr(self, "_model_name", None),
+                                ),
+                                RecoveryClaimMember("recovery"),
+                            )
+                        )
+                        if recovery_enabled
+                        else None
+                    ),
                 ),
-                max_gen_len=max_gen_len,
-                temperature=temperature,
-                cfg_coef=cfg_coef,
-                use_sampling=False,
-                expected_eos_id=eos_id,
                 expected_frame_rate=self._tokenizer.frame_rate,
-                expected_vocab=tuple(self._tokenizer._vocab),
-                prompt_bucket=prompt_plan.padded_tokens,
-                trace_collector=trace_collector,
-                trace_context=(*trace_context_prefix, "bootstrap", chunk_index),
                 target_model=first_chunk_model,
                 model_role="recovery",
                 collect_shift_margins=True,
-                guard_config=primary_guard,
-                recovery_group_claim=(
-                    RecoveryGroupClaim(
-                        (
-                            RecoveryClaimMember(
-                                "primary",
-                                getattr(self, "_model_name", None),
-                            ),
-                            RecoveryClaimMember("recovery"),
-                        )
-                    )
-                    if recovery_enabled
-                    else None
-                ),
             )
             if not isinstance(bootstrap_result, RecoveryCandidateResult):
                 raise TypeError(
@@ -844,11 +837,8 @@ def forcing_stream(
             deferred_primary_handle = bootstrap_result.resident_handle
         elif defer_generation:
             checkpoint_token_ids = (
-                tuple(
-                    token
-                    for token, event in enumerate(self._tokenizer._vocab)
-                    if event.type == "shift"
-                    and event.value >= verification_end_shift
+                checkpoint_shift_tokens(
+                    self._tokenizer._vocab, verification_end_shift
                 )
                 if checkpoint_generation
                 and recovery_enabled
@@ -1178,65 +1168,85 @@ def forcing_stream(
                 if secondary_recovery_shifted
                 else prompt_plan.padded_tokens
             )
-            secondary_request = RecoveryCandidateRequest(
-                candidate_name=secondary_name,
-                condition=secondary_condition,
-                prompt_ids=tuple(secondary_prompt_ids),
-                forbidden_token_ids=(
-                    tuple(int(token) for token in forbidden_tokens.tolist())
-                    if forbidden_tokens is not None
-                    else ()
-                ),
-                max_gen_len=max_gen_len,
-                use_sampling=secondary_sampling,
-                temperature=temperature,
-                cfg_coef=cfg_coef,
-                expected_eos_id=eos_id,
-                expected_frame_rate=self._tokenizer.frame_rate,
-                expected_vocab=tuple(self._tokenizer._vocab),
-                verify_shift_value=round(
+            vocab = tuple(self._tokenizer._vocab)
+            forbidden_ids = (
+                tuple(int(token) for token in forbidden_tokens.tolist())
+                if forbidden_tokens is not None
+                else ()
+            )
+            secondary_checkpoint = checkpoint_shift_tokens(
+                vocab,
+                round(
                     (verification_end - secondary_seek)
                     * self._tokenizer.frame_rate
                 ),
-                prompt_bucket=secondary_prompt_bucket,
-                sampling_seed=seed if secondary_sampling else None,
-                trace_collector=trace_collector,
-                trace_context=(*trace_context_prefix, secondary_name, chunk_index),
+            )
+            secondary_request = RecoveryCandidateSpec(
+                candidate_name=secondary_name,
+                request=GenerationRequest(
+                    condition=secondary_condition,
+                    prompt_ids=tuple(secondary_prompt_ids),
+                    forbidden_token_ids=forbidden_ids,
+                    max_gen_len=max_gen_len,
+                    use_sampling=secondary_sampling,
+                    temperature=temperature,
+                    cfg_coef=cfg_coef,
+                    eos_id=eos_id,
+                    prompt_bucket=secondary_prompt_bucket,
+                    sampling_seed=seed if secondary_sampling else None,
+                    trace_collector=trace_collector,
+                    trace_context=(
+                        *trace_context_prefix, secondary_name, chunk_index
+                    ),
+                    checkpoint_token_ids=secondary_checkpoint,
+                    guard_config=recovery_guard,
+                    guard_vocab=vocab,
+                    temporal_grammar=TemporalGrammarConfig.from_vocab(
+                        vocab, tuple(secondary_prompt_ids), secondary_checkpoint
+                    ),
+                ),
+                expected_frame_rate=self._tokenizer.frame_rate,
                 target_model=(
                     getattr(self, "_model_name", None)
                     if secondary_sampling
                     else None
                 ),
                 model_role="primary" if secondary_sampling else "recovery",
-                guard_config=recovery_guard,
             )
-            shifted_request = RecoveryCandidateRequest(
-                candidate_name="shifted_replay",
-                condition=shifted_condition,
-                prompt_ids=tuple(shifted_prompt_ids),
-                forbidden_token_ids=(
-                    tuple(int(token) for token in forbidden_tokens.tolist())
-                    if forbidden_tokens is not None
-                    else ()
-                ),
-                max_gen_len=max_gen_len,
-                use_sampling=True,
-                temperature=temperature,
-                cfg_coef=cfg_coef,
-                expected_eos_id=eos_id,
-                expected_frame_rate=self._tokenizer.frame_rate,
-                expected_vocab=tuple(self._tokenizer._vocab),
-                verify_shift_value=round(
+            shifted_checkpoint = checkpoint_shift_tokens(
+                vocab,
+                round(
                     (verification_end - shifted_seek)
                     * self._tokenizer.frame_rate
                 ),
-                prompt_bucket=shifted_prompt_plan.padded_tokens,
-                sampling_seed=seed,
-                trace_collector=trace_collector,
-                trace_context=(*trace_context_prefix, "shifted_replay", chunk_index),
+            )
+            shifted_request = RecoveryCandidateSpec(
+                candidate_name="shifted_replay",
+                request=GenerationRequest(
+                    condition=shifted_condition,
+                    prompt_ids=tuple(shifted_prompt_ids),
+                    forbidden_token_ids=forbidden_ids,
+                    max_gen_len=max_gen_len,
+                    use_sampling=True,
+                    temperature=temperature,
+                    cfg_coef=cfg_coef,
+                    eos_id=eos_id,
+                    prompt_bucket=shifted_prompt_plan.padded_tokens,
+                    sampling_seed=seed,
+                    trace_collector=trace_collector,
+                    trace_context=(
+                        *trace_context_prefix, "shifted_replay", chunk_index
+                    ),
+                    checkpoint_token_ids=shifted_checkpoint,
+                    guard_config=recovery_guard,
+                    guard_vocab=vocab,
+                    temporal_grammar=TemporalGrammarConfig.from_vocab(
+                        vocab, tuple(shifted_prompt_ids), shifted_checkpoint
+                    ),
+                ),
+                expected_frame_rate=self._tokenizer.frame_rate,
                 target_model=getattr(self, "_model_name", None),
                 model_role="primary",
-                guard_config=recovery_guard,
             )
 
             if defer_generation:
@@ -1345,15 +1355,111 @@ def forcing_stream(
                 if checkpoint_selection is not None
                 else None
             )
-            if recovery_selection == "checkpoint":
-                candidate_names = (
-                    [checkpoint_selected_name]
-                    if checkpoint_selected_name in candidate_states
-                    else []
+            # The checkpoint winner resumes first; the losers' paused KV is
+            # kept until every attempt is over (the discard block below), so a
+            # winner whose CONTINUATION fails terminally can be replaced by
+            # the next checkpoint-eligible candidate instead of ending as a
+            # frontier prefix or a discarded chunk. Owner-directed 2026-08-29;
+            # measured pool: 57 discarded + 23 frontier of 2053 decisions.
+            if (
+                recovery_selection == "checkpoint"
+                and checkpoint_selected_name == "primary"
+                and primary_handle is not None
+            ):
+                continuation = yield from _resume_resident_generation(
+                    primary_handle
                 )
+                chunk_tokens = list(continuation.tokens)
+                ended = continuation.emitted_eos
+                primary_handle = continuation.resident_handle
+                primary_summary = continuation.guard_summary or primary_summary
+                primary_hard_reason = _critical_guard_reason(
+                    continuation.guard_findings
+                )
+                (
+                    primary_chunk_quality,
+                    primary_chunk_action,
+                    primary_chunk_findings,
+                    primary_chunk_assessment,
+                ) = _evaluate_chunk_quality(
+                    self,
+                    chunk_tokens,
+                    seek,
+                    ownership_start,
+                    primary_quality_end,
+                    max(0, len(chunk_tokens) - len(prompt_ids)),
+                    primary_quality_guard,
+                    chunk_quality_history.reference(),
+                    primary_summary,
+                )
+                primary_diagnostic = evaluate_candidate(
+                    "primary",
+                    chunk_tokens,
+                    len(prompt_ids),
+                    ended,
+                    self._tokenizer._vocab,
+                    verification_match=primary_match,
+                    forced_invalid_reason=primary_hard_reason,
+                    model_name=getattr(self, "_model_name", None),
+                    sampling=use_sampling,
+                    condition_seek_time=seek,
+                    chunk_quality=primary_chunk_quality,
+                    chunk_guard_reasons=tuple(
+                        finding.reason for finding in primary_chunk_findings
+                    ),
+                    guard_findings=(
+                        *primary_guard_findings,
+                        *primary_chunk_findings,
+                    ),
+                    chunk_quality_reference_samples=(
+                        chunk_quality_reference_samples
+                    ),
+                    chunk_quality_assessment=primary_chunk_assessment,
+                )
+            attempted_names: set[str] = set()
+
+            def _fallback_candidates(
+                *,
+                # Bound at def time, re-bound each chunk iteration -- the
+                # closure-over-loop-variable hazard (B023) made explicit.
+                _states=candidate_states,
+                _attempted=attempted_names,
+                _secondary=secondary_name,
+            ) -> list[str]:
+                """Unattempted candidates still standing, best score first.
+
+                Checkpoint diagnostics only: an attempted candidate's
+                diagnostic has been replaced by its (failed) completed one, so
+                it can never re-enter."""
+                return sorted(
+                    (
+                        name
+                        for name in ("shifted_replay", _secondary)
+                        if name not in _attempted
+                        and _states[name].diagnostic.structural_valid
+                        and _states[name].diagnostic.reference_eligible
+                        and _states[name].diagnostic
+                        .verification_match.score is not None
+                    ),
+                    key=lambda name: _states[name]
+                    .diagnostic.verification_match.score,
+                    reverse=True,
+                )
+
+            if recovery_selection == "checkpoint":
+                if checkpoint_selected_name in candidate_states:
+                    candidate_names = [checkpoint_selected_name]
+                elif checkpoint_selected_name == "primary" and not (
+                    primary_diagnostic.structural_valid
+                    and primary_diagnostic.reference_eligible
+                ):
+                    # The winner's own continuation failed; the losers are
+                    # still paused at their checkpoints.
+                    candidate_names = _fallback_candidates()[:1]
+                else:
+                    candidate_names = []
             else:
                 candidate_names = [secondary_name]
-            attempted_names: set[str] = set()
             for name in candidate_names:
                 checkpoint_candidate = candidate_states[name].diagnostic
                 if not checkpoint_candidate.structural_valid:
@@ -1457,62 +1563,15 @@ def forcing_stream(
                     and not state.chunk_quality_safe
                 ):
                     candidate_names.append("shifted_replay")
-
-            if (
-                recovery_selection == "checkpoint"
-                and checkpoint_selected_name == "primary"
-                and primary_handle is not None
-            ):
-                continuation = yield from _resume_resident_generation(
-                    primary_handle
-                )
-                chunk_tokens = list(continuation.tokens)
-                ended = continuation.emitted_eos
-                primary_handle = continuation.resident_handle
-                primary_summary = continuation.guard_summary or primary_summary
-                primary_hard_reason = _critical_guard_reason(
-                    continuation.guard_findings
-                )
-                (
-                    primary_chunk_quality,
-                    primary_chunk_action,
-                    primary_chunk_findings,
-                    primary_chunk_assessment,
-                ) = _evaluate_chunk_quality(
-                    self,
-                    chunk_tokens,
-                    seek,
-                    ownership_start,
-                    primary_quality_end,
-                    max(0, len(chunk_tokens) - len(prompt_ids)),
-                    primary_quality_guard,
-                    chunk_quality_history.reference(),
-                    primary_summary,
-                )
-                primary_diagnostic = evaluate_candidate(
-                    "primary",
-                    chunk_tokens,
-                    len(prompt_ids),
-                    ended,
-                    self._tokenizer._vocab,
-                    verification_match=primary_match,
-                    forced_invalid_reason=primary_hard_reason,
-                    model_name=getattr(self, "_model_name", None),
-                    sampling=use_sampling,
-                    condition_seek_time=seek,
-                    chunk_quality=primary_chunk_quality,
-                    chunk_guard_reasons=tuple(
-                        finding.reason for finding in primary_chunk_findings
-                    ),
-                    guard_findings=(
-                        *primary_guard_findings,
-                        *primary_chunk_findings,
-                    ),
-                    chunk_quality_reference_samples=(
-                        chunk_quality_reference_samples
-                    ),
-                    chunk_quality_assessment=primary_chunk_assessment,
-                )
+                if (
+                    recovery_selection == "checkpoint"
+                    and not state.chunk_quality_safe
+                ):
+                    # Same shape as the completed-quality clause above: the
+                    # attempted candidate's completed chunk failed, the next
+                    # eligible one is still paused at its checkpoint -- try it
+                    # before settling for a frontier prefix or a discard.
+                    candidate_names.extend(_fallback_candidates()[:1])
 
             for name in ("shifted_replay", secondary_name):
                 state = candidate_states[name]
@@ -1548,20 +1607,26 @@ def forcing_stream(
                 candidate_states[secondary_name].diagnostic,
             ]
             if recovery_selection == "checkpoint":
-                selected_name = (
-                    checkpoint_selected_name
-                    if checkpoint_selected_name == "primary"
+                # The winner when its completed chunk survived; otherwise the
+                # first fallback whose did. `candidate_names` is attempt order,
+                # which is preference order by construction.
+                if (
+                    checkpoint_selected_name == "primary"
                     and primary_diagnostic.structural_valid
                     and primary_diagnostic.reference_eligible
-                    or checkpoint_selected_name in attempted_names
-                    and candidate_states[
-                        checkpoint_selected_name
-                    ].diagnostic.structural_valid
-                    and candidate_states[
-                        checkpoint_selected_name
-                    ].diagnostic.reference_eligible
-                    else None
-                )
+                ):
+                    selected_name = "primary"
+                else:
+                    selected_name = next(
+                        (
+                            name
+                            for name in candidate_names
+                            if name in attempted_names
+                            and candidate_states[name].diagnostic.structural_valid
+                            and candidate_states[name].diagnostic.reference_eligible
+                        ),
+                        None,
+                    )
             else:
                 recovery_order = recovery_candidate_order(
                     primary_diagnostic,
@@ -1578,7 +1643,14 @@ def forcing_stream(
 
             if selected_name is None:
                 frontier_names = (
-                    [checkpoint_selected_name]
+                    # Every completed attempt is frontier material, the winner
+                    # first -- a fallback that also failed may still hold a
+                    # longer clean prefix than the winner's.
+                    list(
+                        dict.fromkeys(
+                            [checkpoint_selected_name, *candidate_names]
+                        )
+                    )
                     if recovery_selection == "checkpoint"
                     else list(candidate_names)
                 )
@@ -1649,36 +1721,44 @@ def forcing_stream(
             # with no prompt, so it costs a full chunk on the larger model.
             # Disabling it makes that chunk a discard instead.
             if selected_name is None and fresh_reanchor:
-                fresh_request = RecoveryCandidateRequest(
+                fresh_vocab = tuple(self._tokenizer._vocab)
+                fresh_request = RecoveryCandidateSpec(
                     candidate_name="fresh_reanchor",
-                    condition=condition,
-                    prompt_ids=(),
-                    forbidden_token_ids=(
-                        tuple(int(token) for token in forbidden_tokens.tolist())
-                        if forbidden_tokens is not None
-                        else ()
+                    request=GenerationRequest(
+                        condition=condition,
+                        prompt_ids=(),
+                        forbidden_token_ids=(
+                            tuple(
+                                int(token)
+                                for token in forbidden_tokens.tolist()
+                            )
+                            if forbidden_tokens is not None
+                            else ()
+                        ),
+                        max_gen_len=max_gen_len,
+                        use_sampling=False,
+                        temperature=temperature,
+                        cfg_coef=cfg_coef,
+                        eos_id=eos_id,
+                        trace_collector=trace_collector,
+                        trace_context=(
+                            *trace_context_prefix,
+                            "fresh_reanchor",
+                            chunk_index,
+                        ),
+                        # Fresh has no later candidate and never publishes a
+                        # resident handle. A live critical finding completes
+                        # the row as terminally rejected; final validation
+                        # still runs.
+                        guard_config=fresh_guard,
+                        guard_vocab=fresh_vocab,
+                        temporal_grammar=TemporalGrammarConfig.from_vocab(
+                            fresh_vocab, (), ()
+                        ),
                     ),
-                    max_gen_len=max_gen_len,
-                    use_sampling=False,
-                    temperature=temperature,
-                    cfg_coef=cfg_coef,
-                    expected_eos_id=eos_id,
                     expected_frame_rate=self._tokenizer.frame_rate,
-                    expected_vocab=tuple(self._tokenizer._vocab),
-                    verify_shift_value=None,
-                    prompt_bucket=None,
-                    trace_collector=trace_collector,
-                    trace_context=(
-                        *trace_context_prefix,
-                        "fresh_reanchor",
-                        chunk_index,
-                    ),
                     target_model=fresh_reanchor_model,
                     model_role="recovery",
-                    # Fresh has no later candidate and never publishes a
-                    # resident handle. A live critical finding completes the
-                    # row as terminally rejected; final validation still runs.
-                    guard_config=fresh_guard,
                 )
                 if defer_generation:
                     fresh_result = yield fresh_request
