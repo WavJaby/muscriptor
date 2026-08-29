@@ -155,12 +155,85 @@ MT3_FULL_PLUS_GROUP_NAMES: dict[str, int] = {
 }
 
 
+# Perceptual aliases accepted alongside the group names. The group vocabulary is
+# derived from General MIDI programs, so it splits distinctions no listener can
+# label from a mixture (soprano/alto vs tenor vs baritone sax) and offers no name
+# for the family an audio classifier actually asserts ("brass", "reed"). Callers
+# that get their instruments from listening — or from a classifier — need these;
+# callers that know the exact GM group keep using its name.
+INSTRUMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    # One perceptual instrument that GM splits across groups.
+    "electric_guitar": ("clean_electric_guitar", "distorted_electric_guitar"),
+    "saxophone": ("soprano_and_alto_sax", "tenor_sax", "baritone_sax"),
+    "string_section": ("string_ensemble", "synth_strings"),
+    # Families. These are perceptual groupings, deliberately not General MIDI's
+    # eight-program blocks: GM files timpani under Strings and choir under
+    # Ensemble, so its families would open unrelated instruments.
+    "keyboard": ("acoustic_piano", "electric_piano"),
+    "guitar": (
+        "acoustic_guitar",
+        "clean_electric_guitar",
+        "distorted_electric_guitar",
+    ),
+    "bass": ("acoustic_bass", "electric_bass"),
+    "string": (
+        "violin",
+        "viola",
+        "cello",
+        "contrabass",
+        "orchestral_harp",
+        "string_ensemble",
+        "synth_strings",
+    ),
+    "brass": ("trumpet", "trombone", "tuba", "french_horn", "brass_section"),
+    "reed": (
+        "soprano_and_alto_sax",
+        "tenor_sax",
+        "baritone_sax",
+        "clarinet",
+        "oboe",
+        "english_horn",
+        "bassoon",
+    ),
+    "mallet": ("chromatic_percussion", "timpani"),
+    # synth_strings answers to the string section it imitates, not to this.
+    "synth": ("synth_lead", "synth_pad"),
+}
+
+
+def _program_group_names() -> dict[int, str]:
+    """General MIDI program -> the named group that decodes it.
+
+    Lets a caller name an instrument the way a DAW shows it. Programs whose
+    group has no name are absent: they are unaddressable, not silently nearest-
+    matched to a neighbour.
+    """
+    by_id = {gid: name for name, gid in MT3_FULL_PLUS_GROUP_NAMES.items()}
+    mapping: dict[int, str] = {}
+    for gid, programs in get_group_program_map(
+        "MT3_FULL_PLUS", misc_programs="OMIT", is_mt3=True
+    ).items():
+        name = by_id.get(gid)
+        if name is None:
+            continue
+        for program in programs:
+            mapping[program] = name
+    return mapping
+
+
+PROGRAM_GROUP_NAMES: dict[int, str] = _program_group_names()
+
+
 def instrument_group_from_names(names: Iterable[str]) -> str:
     """Map exact instrument group names to the model's conditioning string.
 
     The strict counterpart of :func:`resolve_instrument_names`: every name
     must appear verbatim in ``MT3_FULL_PLUS_GROUP_NAMES``. Raises ValueError
     listing the unknown names otherwise.
+
+    Repeats collapse, as they do in :func:`resolve_instrument_names`. A repeated
+    id would only re-embed the same class, and one id per named group is what
+    bounds the conditioning prefix a continuous session must allocate for.
     """
     names = list(names)
     unknown = [n for n in names if n not in MT3_FULL_PLUS_GROUP_NAMES]
@@ -169,22 +242,40 @@ def instrument_group_from_names(names: Iterable[str]) -> str:
             f"unknown instrument name(s): {', '.join(map(repr, unknown))}; "
             f"valid names: {', '.join(MT3_FULL_PLUS_GROUP_NAMES)}"
         )
-    return " ".join(str(MT3_FULL_PLUS_GROUP_NAMES[n]) for n in names)
+    return " ".join(
+        str(gid) for gid in dict.fromkeys(MT3_FULL_PLUS_GROUP_NAMES[n] for n in names)
+    )
 
 
 def resolve_instrument_names(tokens: Iterable[str]) -> list[str]:
     """Resolve loosely-typed instrument tokens to canonical group names.
 
-    Matching is case-insensitive; a token that is not an exact name may be
-    any substring that matches exactly one group name (``"timp"`` →
-    ``"timpani"``). Raises ValueError when a token is ambiguous (listing the
-    candidates) or matches nothing (suggesting close spellings).
+    Matching is case-insensitive. A token may be an exact group name, an exact
+    alias from ``INSTRUMENT_ALIASES`` (expanding to several groups), a General
+    MIDI program number, or any substring that matches exactly one group name
+    (``"timp"`` → ``"timpani"``). Exact matches are tried before substrings, so
+    an alias always wins over a coincidental substring hit. Repeats collapse.
+    Raises ValueError when a token is ambiguous (listing the candidates) or
+    matches nothing (suggesting close spellings).
     """
     resolved = []
     for token in tokens:
         t = token.strip().lower()
         if t in MT3_FULL_PLUS_GROUP_NAMES:
             resolved.append(t)
+            continue
+        if t in INSTRUMENT_ALIASES:
+            resolved.extend(INSTRUMENT_ALIASES[t])
+            continue
+        if t.isdigit():
+            program = int(t)
+            name = PROGRAM_GROUP_NAMES.get(program)
+            if name is None:
+                raise ValueError(
+                    f"General MIDI program {program} has no addressable "
+                    "instrument group"
+                )
+            resolved.append(name)
             continue
         hits = [n for n in MT3_FULL_PLUS_GROUP_NAMES if t in n]
         if len(hits) == 1:
@@ -202,11 +293,14 @@ def resolve_instrument_names(tokens: Iterable[str]) -> list[str]:
                     for part in (name, *name.split("_"))
                 )
 
-            ranked = sorted(MT3_FULL_PLUS_GROUP_NAMES, key=closeness, reverse=True)
+            candidates = [*MT3_FULL_PLUS_GROUP_NAMES, *INSTRUMENT_ALIASES]
+            ranked = sorted(candidates, key=closeness, reverse=True)
             suggestions = [n for n in ranked[:3] if closeness(n) >= 0.6]
             hint = f" — did you mean {', '.join(suggestions)}?" if suggestions else ""
             raise ValueError(f"unknown instrument name {token!r}{hint}")
-    return resolved
+    # An alias overlapping an explicit name must not emit the group twice: the
+    # conditioning string would repeat a group id.
+    return list(dict.fromkeys(resolved))
 
 
 class MT3Tokenizer:

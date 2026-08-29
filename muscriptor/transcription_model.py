@@ -6,7 +6,7 @@ import logging
 import math
 import time
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import torch
@@ -15,6 +15,7 @@ from safetensors.torch import load_file
 
 import muscriptor.accelerator
 from muscriptor import overlap_runtime
+from muscriptor.chunk_quality import ChunkQualityHistory
 from muscriptor.diagnostics import route_iterator
 from muscriptor.events import (
     ChunkBoundary,
@@ -25,15 +26,17 @@ from muscriptor.events import (
 )
 from muscriptor.generation_anomaly import (
     DEFAULT_ANOMALY_CONFIG,
-    AnomalyMode,
     AnomalyMonitorConfig,
     GenerationAnomalyEvent,
 )
+from muscriptor.generation_batch import resolve_generation_requests
+from muscriptor.generation_guard import HardPitchEnvelopeConfig
 from muscriptor.model_loading import (
     _SAMPLE_RATE,
     _SEGMENT_DURATION,
     _build_instrument_for_program,
     _build_model,
+    _model_revision,
     _remap_single_codebook_keys,
     _resolve_config,
     _resolve_source,
@@ -51,7 +54,7 @@ from muscriptor.overlap import (
 from muscriptor.recovery import (
     RecoveryDiagnosticsEvent,
 )
-from muscriptor.recovery_runtime import SecondaryRecoveryRunner, forcing_stream
+from muscriptor.recovery_runtime import RecoverySelection, forcing_stream
 from muscriptor.tokenizer.mt3 import (
     MT3_FULL_PLUS_GROUP_NAMES,
     MT3Tokenizer,
@@ -79,12 +82,16 @@ def _timed(
     label: str,
     store: list[tuple[str, float]] | None = None,
     stderr_logger: logging.Logger | None = None,
+    *,
+    device: torch.device | None = None,
 ):
     """Log and (optionally) record how long a block of work takes."""
-    muscriptor.accelerator.synchronize()
+    if device is not None and device.type != "cpu":
+        muscriptor.accelerator.synchronize()
     t0 = time.perf_counter()
     yield
-    muscriptor.accelerator.synchronize()
+    if device is not None and device.type != "cpu":
+        muscriptor.accelerator.synchronize()
     dt = time.perf_counter() - t0
     (stderr_logger or logging.getLogger("muscriptor.stderr")).info(
         "[muscriptor] %s: %.2fs",
@@ -93,6 +100,29 @@ def _timed(
     )
     if store is not None:
         store.append((label, dt))
+
+
+def _condition_span_bounds(model: LMModel) -> dict[str, int]:
+    """Longest prefix each conditioner can contribute to one prepared row.
+
+    `_build_conditions` is the only producer of transcription conditions and
+    every term in it has an exact ceiling: the chunk is padded to
+    `_SEGMENT_DURATION` before the mel window, so its frame count is constant;
+    `instrument_group_from_names` emits one id per distinct named group, so the
+    instrument span is bounded by the group vocabulary; `dataset_name` is always
+    the null class. A continuous session sizes its shared KV and position
+    tensors from this, because it allocates them once from whichever batch
+    created it and then hot-replaces slots with rows conditioned on other
+    instrument sets — which is the only quantity here that varies between rows.
+    """
+    mel = model.condition_provider.conditioners["self_wav"]
+    segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
+    return {
+        # Centred frames: one per hop, plus the window opening at sample zero.
+        "self_wav": 1 + segment_samples // mel.hop_length,
+        "instrument_group": len(MT3_FULL_PLUS_GROUP_NAMES),
+        "dataset_name": 1,
+    }
 
 
 class TranscriptionModel:
@@ -115,6 +145,34 @@ class TranscriptionModel:
         self._device = device
         self._instrument_for_program = _build_instrument_for_program(tokenizer)
         self._model_name = "unknown"
+
+    def move_to(self, device: str | torch.device) -> None:
+        """Move resident weights while preserving suspended session identity."""
+        target = torch.device(device)
+        self._model.to(target)
+        for module in self._model.modules():
+            if hasattr(module, "device"):
+                module.device = target
+        self._device = target
+
+    def producer_view(self) -> "TranscriptionModel":
+        """Return a weight-free view for deferred event production.
+
+        Deferred transcription advances build audio/conditioning payloads and
+        route generation events; they must not invoke model weights. Keeping a
+        tokenizer/device view lets that CPU-side work continue while the
+        worker lane decodes, without retaining a second weight instance or
+        observing a model that the cache moved to CPU.
+        """
+        view = object.__new__(type(self))
+        view._model = None
+        view._tokenizer = self._tokenizer
+        # Event/prompt preparation must stay off the accelerator. The weighted
+        # scheduler model moves/encodes the returned conditions on submission.
+        view._device = torch.device("cpu")
+        view._instrument_for_program = self._instrument_for_program
+        view._model_name = self._model_name
+        return view
 
     @classmethod
     def load_model(
@@ -160,6 +218,7 @@ class TranscriptionModel:
         weights_path = download_if_necessary(source)
         model = _build_model(device, _resolve_config(source, weights_path))
         model.eval()
+        model.condition_span_bounds = _condition_span_bounds(model)
 
         state_dict = load_file(weights_path, device=str(device))
         state_dict = _remap_single_codebook_keys(state_dict)
@@ -178,6 +237,7 @@ class TranscriptionModel:
 
         loaded = cls(model=model, tokenizer=tokenizer, device=device)
         loaded._model_name = requested_source
+        loaded._model_revision = _model_revision(weights_path)
         return loaded
 
     # ------------------------------------------------------------------
@@ -195,16 +255,26 @@ class TranscriptionModel:
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
         _overlap_window: OverlapWindow | None = None,
-        anomaly_mode: AnomalyMode = "off",
-        overlap_recovery: bool = False,
+        anomaly_detection: bool = True,
+        overlap_detection: bool = True,
+        recovery: bool = True,
         _recovery_shift_seconds: float = 1.0,
+        _recovery_selection: RecoverySelection = "checkpoint",
         _secondary_recovery_shifted: bool = False,
         recovery_seed: int = 0,
-        recovery_model_loader: Callable[[], "TranscriptionModel"] | None = None,
-        secondary_recovery_runner: SecondaryRecoveryRunner | None = None,
         replay_seconds: float = 0.6,
         min_verify_seconds: float = 0.4,
         _anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
+        _defer_generation: bool = False,
+        _checkpoint_generation: bool = False,
+        _trace_collector=None,
+        _trace_context_prefix: tuple[object, ...] = (),
+        _first_chunk_model: str | None = None,
+        _fresh_reanchor_model: str | None = None,
+        _fresh_reanchor: bool = True,
+        _chunk_quality_history: ChunkQualityHistory | None = None,
+        _hard_pitch_envelope: HardPitchEnvelopeConfig | None = None,
+        _overlap_probe: bool = False,
     ) -> Iterator[
         NoteStartEvent
         | NoteEndEvent
@@ -247,6 +317,8 @@ class TranscriptionModel:
         batch_size = self._resolve_batch_size(batch_size, prelude_forcing)
         if recovery_seed < 0:
             raise ValueError("recovery_seed must be non-negative")
+        if _recovery_selection not in {"checkpoint", "completed_quality"}:
+            raise ValueError("invalid recovery selection policy")
         if not 0 <= _recovery_shift_seconds < _SEGMENT_DURATION:
             raise ValueError("recovery shift must be in [0, 5)")
         if replay_seconds < 0 or min_verify_seconds < 0:
@@ -261,11 +333,11 @@ class TranscriptionModel:
                 "five-second "
                 "audio condition"
             )
-        if (anomaly_mode == "recovery" or overlap_recovery) and (
+        if recovery and (
             replay_seconds == 0 or min_verify_seconds == 0
         ):
             raise ValueError("recovery requires positive replay and verification")
-        if (anomaly_mode == "recovery" or overlap_recovery) and (
+        if recovery and (
             not prelude_forcing or beam_size != 1
         ):
             raise ValueError(
@@ -304,10 +376,14 @@ class TranscriptionModel:
 
         if isinstance(audio, tuple):
             tensor, sample_rate = audio
-            with _timed("load audio", timings, stderr_logger):
+            with _timed(
+                "load audio", timings, stderr_logger, device=self._device
+            ):
                 wav = self._load_wav(tensor, sample_rate)
         else:
-            with _timed("load audio", timings, stderr_logger):
+            with _timed(
+                "load audio", timings, stderr_logger, device=self._device
+            ):
                 wav = self._load_wav(audio, None)
 
         total_samples = wav.shape[-1]
@@ -334,19 +410,7 @@ class TranscriptionModel:
             stride_seconds,
         )
 
-        with _timed("build conditions", timings, stderr_logger):
-            all_conditions: list[ConditioningAttributes] = []
-            seek_times: list[float] = []
-            for i in range(num_chunks):
-                seek_time = i * stride_seconds
-                start = round(seek_time * _SAMPLE_RATE)
-                chunk = wav[:, start : start + segment_samples]
-                if chunk.shape[-1] < segment_samples:
-                    chunk = F.pad(chunk, (0, segment_samples - chunk.shape[-1]))
-                all_conditions.append(
-                    self._build_conditions(chunk, instrument_group)[0]
-                )
-                seek_times.append(seek_time)
+        seek_times = [index * stride_seconds for index in range(num_chunks)]
 
         t_gen = time.perf_counter()
 
@@ -354,9 +418,8 @@ class TranscriptionModel:
         # timing baseline (t0) for the first chunk, before any tokens are gen'd.
         yield ProgressEvent(completed=0, total=num_chunks)
 
-        yield from decode_model_tokens(
-            self._generate_token_stream(
-                all_conditions,
+        token_stream = self._generate_token_stream(
+                None,
                 seek_times,
                 wav,
                 instrument_group,
@@ -370,23 +433,36 @@ class TranscriptionModel:
                 beam_size,
                 forbidden_tokens,
                 overlap_window=overlap_window,
-                anomaly_mode=anomaly_mode,
-                overlap_recovery=overlap_recovery,
+                anomaly_detection=anomaly_detection,
+                overlap_detection=overlap_detection,
+                recovery=recovery,
                 recovery_shift_seconds=_recovery_shift_seconds,
+                recovery_selection=_recovery_selection,
                 secondary_recovery_shifted=_secondary_recovery_shifted,
                 anomaly_config=_anomaly_config,
                 recovery_seed=recovery_seed,
-                recovery_model_loader=recovery_model_loader,
-                secondary_recovery_runner=secondary_recovery_runner,
                 stdout_logger=stdout_logger,
                 stderr_logger=stderr_logger,
-            ),
+                _defer_generation=_defer_generation,
+                _checkpoint_generation=_checkpoint_generation,
+                _trace_collector=_trace_collector,
+                _trace_context_prefix=_trace_context_prefix,
+                _first_chunk_model=_first_chunk_model,
+                _fresh_reanchor_model=_fresh_reanchor_model,
+                _fresh_reanchor=_fresh_reanchor,
+                _chunk_quality_history=_chunk_quality_history,
+                _hard_pitch_envelope=_hard_pitch_envelope,
+                _overlap_probe=_overlap_probe,
+            )
+        yield from decode_model_tokens(
+            token_stream,
             self._tokenizer._vocab,
             self._instrument_for_program,
             frame_rate=self._tokenizer.frame_rate,
         )
 
-        muscriptor.accelerator.synchronize()
+        if self._device.type != "cpu":
+            muscriptor.accelerator.synchronize()
         target_logger = stderr_logger or logging.getLogger("muscriptor.stderr")
         target_logger.info(
             "[muscriptor] generate total: %.2fs",
@@ -421,7 +497,7 @@ class TranscriptionModel:
     # ------------------------------------------------------------------
     def _generate_token_stream(
         self,
-        all_conditions: list[ConditioningAttributes],
+        all_conditions: list[ConditioningAttributes] | None,
         seek_times: list[float],
         wav: torch.Tensor,
         instrument_group: str | None,
@@ -435,16 +511,26 @@ class TranscriptionModel:
         beam_size: int = 1,
         forbidden_tokens: torch.Tensor | None = None,
         overlap_window: OverlapWindow | None = None,
-        anomaly_mode: AnomalyMode = "off",
-        overlap_recovery: bool = False,
+        anomaly_detection: bool = True,
+        overlap_detection: bool = True,
+        recovery: bool = True,
         recovery_shift_seconds: float = 1.0,
+        recovery_selection: RecoverySelection = "checkpoint",
         secondary_recovery_shifted: bool = False,
         anomaly_config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
         recovery_seed: int = 0,
-        recovery_model_loader: Callable[[], "TranscriptionModel"] | None = None,
-        secondary_recovery_runner: SecondaryRecoveryRunner | None = None,
         stdout_logger: logging.Logger | None = None,
         stderr_logger: logging.Logger | None = None,
+        _defer_generation: bool = False,
+        _checkpoint_generation: bool = False,
+        _trace_collector=None,
+        _trace_context_prefix: tuple[object, ...] = (),
+        _first_chunk_model: str | None = None,
+        _fresh_reanchor_model: str | None = None,
+        _fresh_reanchor: bool = True,
+        _chunk_quality_history: ChunkQualityHistory | None = None,
+        _hard_pitch_envelope: HardPitchEnvelopeConfig | None = None,
+        _overlap_probe: bool = False,
     ) -> Iterator[
         int
         | ChunkBoundary
@@ -474,7 +560,7 @@ class TranscriptionModel:
         num_chunks = len(seek_times)
 
         if prelude_forcing and batch_size == 1:
-            yield from forcing_stream(
+            stream = forcing_stream(
                 self,
                 all_conditions,
                 seek_times,
@@ -488,17 +574,34 @@ class TranscriptionModel:
                 beam_size,
                 forbidden_tokens,
                 overlap_window,
-                anomaly_mode,
-                overlap_recovery,
+                anomaly_detection,
+                overlap_detection,
+                recovery,
                 recovery_shift_seconds,
+                recovery_selection,
                 secondary_recovery_shifted,
                 anomaly_config,
                 recovery_seed,
-                recovery_model_loader,
-                secondary_recovery_runner,
                 stdout_logger,
                 stderr_logger,
+                _defer_generation,
+                _checkpoint_generation,
+                _trace_collector,
+                _trace_context_prefix,
+                _first_chunk_model,
+                _fresh_reanchor_model,
+                _chunk_quality_history,
+                _hard_pitch_envelope,
+                _overlap_probe,
+                fresh_reanchor=_fresh_reanchor,
             )
+            if not _defer_generation:
+                stream = resolve_generation_requests(
+                    self,
+                    stream,
+                    stdout_logger=stdout_logger,
+                )
+            yield from stream
             return
 
         # Chunks in a batch generate concurrently, so with batch_size > 1 the
@@ -513,7 +616,30 @@ class TranscriptionModel:
             return ChunkBoundary(seek_times[chunk_index], next_seek_time)
 
         for batch_start in range(0, num_chunks, batch_size):
-            batch_conditions = all_conditions[batch_start : batch_start + batch_size]
+            if all_conditions is None:
+                batch_conditions = []
+                for chunk_index in range(
+                    batch_start,
+                    min(batch_start + batch_size, num_chunks),
+                ):
+                    start = round(seek_times[chunk_index] * _SAMPLE_RATE)
+                    chunk = wav[:, start : start + int(_SEGMENT_DURATION * _SAMPLE_RATE)]
+                    if chunk.shape[-1] < int(_SEGMENT_DURATION * _SAMPLE_RATE):
+                        chunk = F.pad(
+                            chunk,
+                            (
+                                0,
+                                int(_SEGMENT_DURATION * _SAMPLE_RATE)
+                                - chunk.shape[-1],
+                            ),
+                        )
+                    batch_conditions.append(
+                        self._build_conditions(chunk, instrument_group)[0]
+                    )
+            else:
+                batch_conditions = all_conditions[
+                    batch_start : batch_start + batch_size
+                ]
             n = len(batch_conditions)
             buffers: list[list[int]] = [[] for _ in range(n)]
             done = [False] * n
@@ -536,6 +662,11 @@ class TranscriptionModel:
                     early_stop_on_token=eos_id,
                     beam_size=beam_size,
                     forbidden_tokens=forbidden_tokens,
+                    trace_collectors=tuple(_trace_collector for _ in range(n)),
+                    trace_contexts=tuple(
+                        (*_trace_context_prefix, "primary", batch_start + j)
+                        for j in range(n)
+                    ),
                 ),
                 stdout_logger,
             )
@@ -595,24 +726,6 @@ class TranscriptionModel:
     _resolve_overlap_window = overlap_runtime.resolve_overlap_window
     _canonicalize_tokens = overlap_runtime.canonicalize_tokens
 
-    def _validate_recovery_model(
-        self,
-        recovery_model: "TranscriptionModel",
-    ) -> None:
-        """Reject a secondary model that cannot share token histories safely."""
-        if recovery_model._device != self._device:
-            raise ValueError("recovery model must use the primary model device")
-        primary_tokenizer = self._tokenizer
-        recovery_tokenizer = recovery_model._tokenizer
-        if (
-            recovery_tokenizer.eos_id != primary_tokenizer.eos_id
-            or recovery_tokenizer.frame_rate != primary_tokenizer.frame_rate
-            or recovery_tokenizer._vocab != primary_tokenizer._vocab
-            or recovery_tokenizer.group_program_map
-            != primary_tokenizer.group_program_map
-        ):
-            raise ValueError("recovery model tokenizer is incompatible with primary")
-
     # ------------------------------------------------------------------
     def transcribe_to_midi(
         self,
@@ -625,7 +738,9 @@ class TranscriptionModel:
         no_eos_is_ok: bool = True,
         beam_size: int = 1,
         prelude_forcing: bool = True,
-        anomaly_mode: AnomalyMode = "off",
+        anomaly_detection: bool = True,
+        overlap_detection: bool = True,
+        recovery: bool = True,
         recovery_seed: int = 0,
         detect_tempo: TempoDetection = "best-effort",
         stdout_logger: logging.Logger | None = None,
@@ -647,7 +762,9 @@ class TranscriptionModel:
             no_eos_is_ok=no_eos_is_ok,
             beam_size=beam_size,
             prelude_forcing=prelude_forcing,
-            anomaly_mode=anomaly_mode,
+            anomaly_detection=anomaly_detection,
+            overlap_detection=overlap_detection,
+            recovery=recovery,
             recovery_seed=recovery_seed,
             stdout_logger=stdout_logger,
             stderr_logger=stderr_logger,

@@ -179,7 +179,12 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
 
     @app.get("/instruments")
     async def list_instruments():
-        return {"instruments": list(MT3_FULL_PLUS_GROUP_NAMES.keys())}
+        from muscriptor.tokenizer.mt3 import INSTRUMENT_ALIASES
+
+        return {
+            "instruments": list(MT3_FULL_PLUS_GROUP_NAMES.keys()),
+            "aliases": {alias: list(m) for alias, m in INSTRUMENT_ALIASES.items()},
+        }
 
     @app.get("/soundfonts/MuseScore_General.sf3")
     async def soundfont() -> FileResponse:
@@ -197,7 +202,9 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
         instruments: Annotated[list[str], Form(default_factory=list)],
         # "true" fails loudly on tempo detection errors, "false" doesn't even try
         detect_tempo: Annotated[TempoDetection, Form()] = "best-effort",
-        anomaly_mode: Annotated[str, Form()] = "off",
+        anomaly_detection: Annotated[bool, Form()] = True,
+        overlap_detection: Annotated[bool, Form()] = True,
+        recovery: Annotated[bool, Form()] = True,
         recovery_seed: Annotated[int, Form()] = 0,
         x_client_id: Annotated[str | None, Header()] = None,
     ) -> StreamingResponse:
@@ -224,11 +231,6 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
             raise HTTPException(
                 status_code=400,
                 detail=f"unknown instrument name(s): {', '.join(unknown)}",
-            )
-        if anomaly_mode not in ("off", "diagnostics", "recovery"):
-            raise HTTPException(
-                status_code=400,
-                detail="anomaly_mode must be 'off', 'diagnostics', or 'recovery'",
             )
         if recovery_seed < 0:
             raise HTTPException(
@@ -259,7 +261,9 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     instruments=instruments or None,
                     batch_size=1,
                     no_eos_is_ok=True,
-                    anomaly_mode=anomaly_mode,
+                    anomaly_detection=anomaly_detection,
+                    overlap_detection=overlap_detection,
+                    recovery=recovery,
                     recovery_seed=recovery_seed,
                 ):
                     # A newer request preempted this run — stop generating

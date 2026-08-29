@@ -12,7 +12,14 @@ import pytest
 import torch
 from muscriptor.models.lm import LMModel
 from muscriptor.modules.conditioners import ConditioningProvider
-from muscriptor.tokenizer.mt3 import MT3_FULL_PLUS_GROUP_NAMES, MT3Tokenizer
+from muscriptor.tokenizer.mt3 import (
+    INSTRUMENT_ALIASES,
+    MT3_FULL_PLUS_GROUP_NAMES,
+    PROGRAM_GROUP_NAMES,
+    MT3Tokenizer,
+    instrument_group_from_names,
+    resolve_instrument_names,
+)
 from muscriptor.transcription_model import TranscriptionModel
 
 
@@ -146,6 +153,21 @@ def test_generate_unmasked_uses_full_vocabulary(tiny_model):
     assert len(set(tokens)) > 2
 
 
+def test_greedy_applies_independent_per_row_forbidden_masks(tiny_model):
+    mask = torch.ones((2, CARD), dtype=torch.bool)
+    mask[0, 3] = False
+    mask[1, 7] = False
+
+    steps = tiny_model.generate(
+        max_gen_len=4,
+        num_samples=2,
+        use_sampling=False,
+        forbidden_tokens=mask,
+    )
+
+    assert [step.tolist() for step in steps] == [[3, 7]] * 4
+
+
 # ---------------------------------------------------------------------------
 # TranscriptionModel.transcribe: automatic activation
 #
@@ -187,3 +209,70 @@ def test_instruments_given_activates_forbidden_tokens(tokenizer):
 
 def test_no_instruments_means_no_forbidden_tokens(tokenizer):
     assert _forbidden_tokens_used_by_transcribe(None, tokenizer) is None
+
+
+# ---------------------------------------------------------------------------
+# resolve_instrument_names: aliases and General MIDI program numbers
+# ---------------------------------------------------------------------------
+
+
+def test_family_alias_expands_to_every_member_group():
+    assert resolve_instrument_names(["brass"]) == [
+        "trumpet",
+        "trombone",
+        "tuba",
+        "french_horn",
+        "brass_section",
+    ]
+
+
+def test_alias_beats_a_coincidental_substring_match():
+    # "brass" is also a substring of brass_section alone; the exact alias must
+    # win, or a caller asking for the family silently gets one group.
+    assert len(resolve_instrument_names(["brass"])) > 1
+
+
+def test_collapsing_alias_covers_a_split_general_midi_group():
+    # No listener labels tenor against baritone sax in a mixture, so the
+    # perceptual name has to open all three.
+    assert resolve_instrument_names(["saxophone"]) == [
+        "soprano_and_alto_sax",
+        "tenor_sax",
+        "baritone_sax",
+    ]
+
+
+def test_alias_overlapping_an_explicit_name_emits_each_group_once():
+    resolved = resolve_instrument_names(["brass", "trumpet"])
+    assert resolved.count("trumpet") == 1
+    assert instrument_group_from_names(resolved) == "19 20 21 22 23"
+
+
+def test_general_midi_program_resolves_to_its_group():
+    assert resolve_instrument_names(["19"]) == ["organ"]
+    assert resolve_instrument_names(["30"]) == ["distorted_electric_guitar"]
+
+
+def test_general_midi_program_without_a_named_group_is_rejected():
+    # Programs 100/101 land in groups MT3 leaves unnamed; nearest-matching them
+    # to a neighbour would silently transcribe into the wrong instrument.
+    with pytest.raises(ValueError, match="no addressable instrument group"):
+        resolve_instrument_names(["100"])
+
+
+def test_every_alias_resolves_to_real_group_names():
+    for alias, members in INSTRUMENT_ALIASES.items():
+        assert members, alias
+        for member in members:
+            assert member in MT3_FULL_PLUS_GROUP_NAMES, (alias, member)
+
+
+def test_every_program_mapping_names_a_real_group():
+    for program, name in PROGRAM_GROUP_NAMES.items():
+        assert 0 <= program <= 127, program
+        assert name in MT3_FULL_PLUS_GROUP_NAMES, (program, name)
+
+
+def test_substring_and_exact_resolution_still_work():
+    assert resolve_instrument_names(["timp"]) == ["timpani"]
+    assert resolve_instrument_names(["violin"]) == ["violin"]

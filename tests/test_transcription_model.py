@@ -17,10 +17,35 @@ import pytest
 import torch
 from muscriptor.diagnostics import diagnostic_stdout, route_iterator
 from muscriptor.events import ChunkBoundary, ProgressEvent
-from muscriptor.transcription_model import TranscriptionModel
+from muscriptor.model_loading import _SAMPLE_RATE, _SEGMENT_DURATION
+from muscriptor.modules.conditioners import (
+    ClassConditioner,
+    ConditioningProvider,
+    MelSpectrogramConditioner,
+)
+from muscriptor.tokenizer.mt3 import (
+    MT3_FULL_PLUS_GROUP_NAMES,
+    instrument_group_from_names,
+)
+from muscriptor.transcription_model import TranscriptionModel, _condition_span_bounds
 from muscriptor.utils.beats import BeatDetectionError
 
 EOS = 99
+
+
+def test_transcribe_rejects_unknown_recovery_selection():
+    model = SimpleNamespace(
+        _resolve_batch_size=lambda batch_size, forcing: 1,
+    )
+
+    with pytest.raises(ValueError, match="invalid recovery selection policy"):
+        list(
+            TranscriptionModel.transcribe(
+                model,
+                "unused.wav",
+                _recovery_selection="unknown",
+            )
+        )
 
 
 def test_concurrent_iterators_route_nested_diagnostics_per_call():
@@ -50,6 +75,7 @@ def test_concurrent_transcriptions_keep_diagnostics_in_their_own_streams(
     monkeypatch,
 ):
     barrier = threading.Barrier(2)
+    synchronizations = []
 
     class FakeModel:
         _device = torch.device("cpu")
@@ -74,7 +100,7 @@ def test_concurrent_transcriptions_keep_diagnostics_in_their_own_streams(
 
     monkeypatch.setattr(
         "muscriptor.transcription_model.muscriptor.accelerator.synchronize",
-        lambda: None,
+        lambda: synchronizations.append(threading.get_ident()),
     )
     monkeypatch.setattr(
         "muscriptor.transcription_model.decode_model_tokens",
@@ -109,11 +135,12 @@ def test_concurrent_transcriptions_keep_diagnostics_in_their_own_streams(
         [ProgressEvent(completed=0, total=1)],
         [ProgressEvent(completed=0, total=1)],
     ]
+    assert synchronizations == []
     for stream in streams:
         output = stream.getvalue()
         assert output.count("[muscriptor] load audio:") == 1
         assert output.count("[muscriptor] audio:") == 1
-        assert output.count("[muscriptor] build conditions:") == 1
+        assert "[muscriptor] build conditions:" not in output
         assert output.count("[muscriptor] generate total:") == 1
         assert output.count("[muscriptor] transcribe total:") == 1
 
@@ -297,3 +324,46 @@ def test_detect_tempo_modes(monkeypatch):
     # true: the caller wanted to know.
     with pytest.raises(BeatDetectionError):
         model.detect_beat_grid_for((None, None), True)
+
+
+# ---------------------------------------------------------------------------
+# Condition span bounds
+# ---------------------------------------------------------------------------
+
+
+def test_declared_condition_spans_match_a_real_maximal_condition():
+    """Pin the bound a continuous session allocates from to what it encodes.
+
+    The session sizes its shared KV and position tensors once and then admits
+    hot-replacement rows against that size, so an underestimate here is an
+    out-of-range index into device tensors rather than a wrong number.
+    """
+    provider = ConditioningProvider(
+        conditioners={
+            "self_wav": MelSpectrogramConditioner(
+                output_dim=8,
+                device="cpu",
+                sample_rate=_SAMPLE_RATE,
+                n_fft=2048,
+                frame_rate=100,
+                n_mel_bins=512,
+            ),
+            "instrument_group": ClassConditioner(
+                num_classes=1000, output_dim=8, device="cpu"
+            ),
+            "dataset_name": ClassConditioner(
+                num_classes=4, output_dim=8, device="cpu"
+            ),
+        },
+        device="cpu",
+    )
+    attributes = TranscriptionModel._build_conditions(
+        SimpleNamespace(_device=torch.device("cpu")),
+        torch.zeros(1, int(_SEGMENT_DURATION * _SAMPLE_RATE)),
+        instrument_group_from_names(list(MT3_FULL_PLUS_GROUP_NAMES)),
+    )
+    encoded = provider(provider.tokenize(attributes))
+
+    assert {
+        name: int(tensor.shape[1]) for name, (tensor, _) in encoded.items()
+    } == _condition_span_bounds(SimpleNamespace(condition_provider=provider))

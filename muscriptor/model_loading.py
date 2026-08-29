@@ -79,6 +79,16 @@ _CONFIG_FILENAME = "config.json"
 _CONFIG_FIELDS = ("dim", "num_heads", "num_layers", "card")
 
 
+def _model_revision(weights_path: Path) -> str:
+    """Identify cached Hub revisions without hashing large weights twice."""
+    resolved = weights_path.resolve()
+    parent = resolved.parent
+    if parent.parent.name == "snapshots":
+        return f"hf:{parent.name}"
+    stat = resolved.stat()
+    return f"local:{resolved}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
 def _config_from_json(path: Path) -> _ModelConfig:
     """Read a _ModelConfig from a HuggingFace-style config.json."""
     data = json.loads(path.read_text())

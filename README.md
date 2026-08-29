@@ -175,7 +175,9 @@ class TranscriptionModel:
             no_eos_is_ok: bool = True,
             beam_size: int = 1,
             prelude_forcing: bool = True,
-            anomaly_mode: Literal["off", "diagnostics", "recovery"] = "diagnostics",
+            anomaly_detection: bool = True,
+            overlap_detection: bool = True,
+            recovery: bool = True,
         ) -> Generator[NoteStartEvent | NoteEndEvent | ProgressEvent, None, None]:
         """Transcribe audio into a stream of note events.
 
@@ -221,12 +223,12 @@ class TranscriptionModel:
                 generated strictly in order, so it only works with
                 batch_size=1 (the default); set prelude_forcing=False
                 explicitly to use larger batches.
-            anomaly_mode: `off` (default) performs no rolling anomaly monitor
-                work, keeping overlap evaluation isolated. `diagnostics`
-                records repetition and musical-time-stall metrics without
-                changing generated tokens. `recovery` enables monitored
-                recovery candidates. Forced overlap prompt tokens do not enter
-                monitor counts or rolling windows.
+            anomaly_detection: Record rolling repetition and musical-time-stall
+                metrics. Findings are advisory and do not change generated
+                tokens. Forced prompt tokens do not enter monitor windows.
+            overlap_detection: Detect low overlap evidence on primary chunks.
+            recovery: Generate A/B candidates for unsafe or low-overlap chunks.
+                If disabled, unconditional safety still discards unsafe chunks.
 
         Returns:
             Generator of NoteStartEvent, NoteEndEvent and ProgressEvent
@@ -251,7 +253,9 @@ class TranscriptionModel:
             no_eos_is_ok: bool = True,
             beam_size: int = 1,
             prelude_forcing: bool = True,
-            anomaly_mode: Literal["off", "diagnostics", "recovery"] = "diagnostics",
+            anomaly_detection: bool = True,
+            overlap_detection: bool = True,
+            recovery: bool = True,
         ) -> bytes:
         """Same as `transcribe`, but returns a MIDI file as bytes instead
         of a generator of events. Useful when you want to save the MIDI

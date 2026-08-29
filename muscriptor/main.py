@@ -178,16 +178,27 @@ def transcribe(
             ),
         ),
     ] = True,
-    anomaly_mode: Annotated[
-        Literal["off", "diagnostics", "recovery"],
+    disable_anomaly_detection: Annotated[
+        bool,
         typer.Option(
-            "--anomaly-mode",
-            help=(
-                "Issue-1 monitor: recovery replaces anomalous chunks; "
-                "diagnostics only records metrics; off disables monitoring"
-            ),
+            "--disable-anomaly-detection",
+            help="Disable rolling stall and repetition diagnostics",
         ),
-    ] = "off",
+    ] = False,
+    disable_overlap_detection: Annotated[
+        bool,
+        typer.Option(
+            "--disable-overlap-detection",
+            help="Disable low-overlap detection on primary chunks",
+        ),
+    ] = False,
+    disable_recovery: Annotated[
+        bool,
+        typer.Option(
+            "--disable-recovery",
+            help="Disable A/B candidate generation; unsafe chunks are discarded",
+        ),
+    ] = False,
     recovery_seed: Annotated[
         int,
         typer.Option(
@@ -304,7 +315,9 @@ def transcribe(
         no_eos_is_ok=not strict_eos,
         beam_size=beam_size,
         prelude_forcing=prelude_forcing,
-        anomaly_mode=anomaly_mode,
+        anomaly_detection=not disable_anomaly_detection,
+        overlap_detection=not disable_overlap_detection,
+        recovery=not disable_recovery,
         recovery_seed=recovery_seed,
     )
 
@@ -428,9 +441,17 @@ def serve(
 
 @app.command()
 def list_instruments():
-    """List the instrument group names accepted by --instruments."""
+    """List every name --instruments accepts: groups first, then aliases."""
+    from muscriptor.tokenizer.mt3 import INSTRUMENT_ALIASES
+
     for name in MT3_FULL_PLUS_GROUP_NAMES:
         typer.echo(name)
+    typer.echo("")
+    typer.echo("aliases (expand to several groups):")
+    for alias, members in INSTRUMENT_ALIASES.items():
+        typer.echo(f"  {alias} -> {', '.join(members)}")
+    typer.echo("")
+    typer.echo("a General MIDI program number (0-127) also selects its group")
 
 
 def main():
