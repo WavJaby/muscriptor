@@ -44,15 +44,28 @@ __device__ __forceinline__ void store_pair<float>(float* pointer, int lane, floa
 // `r * blocks_per_row + b`, so the product below expands to exactly the slab
 // offset. That equality is what lets this land before any allocator hands out
 // a non-contiguous block, and it is why the numbers must not move here.
+//
+// A defective table entry -- UNMAPPED (-1) or a block past the cache -- must
+// not become an out-of-range access: a device-side fault poisons the CUDA
+// context and the traceback names whatever ran next. So the access is clamped
+// to slot 0 and the fault recorded, and the verdict is read on the host after
+// the tokens are -- the same clamp-then-judge shape as `physical_positions`.
+// One unsigned compare covers both defects: -1 * block_tokens wraps far past
+// any real slot count.
 __device__ __forceinline__ int64_t kv_offset(
     const int64_t* __restrict__ block_table, int physical_row, int max_blocks,
-    int block_tokens, int position, int heads, int head) {
+    int block_tokens, int position, int heads, int head, int64_t total_slots,
+    int* __restrict__ fault) {
   const int block = position / block_tokens;
   const int within = position - block * block_tokens;
-  const int64_t slot =
+  int64_t slot =
       block_table[static_cast<int64_t>(physical_row) * max_blocks + block] *
           block_tokens +
       within;
+  if (static_cast<uint64_t>(slot) >= static_cast<uint64_t>(total_slots)) {
+    atomicOr(fault, 1);
+    slot = 0;
+  }
   return (slot * heads + head) * static_cast<int64_t>(kHeadDim);
 }
 
@@ -66,7 +79,8 @@ __global__ void kernel(const Io* __restrict__ query,
                        const Io* __restrict__ append_value,
                        const int64_t* __restrict__ physical_rows,
                        const int64_t* __restrict__ block_table, int max_blocks,
-                       int block_tokens,
+                       int block_tokens, int64_t total_slots,
+                       int* __restrict__ fault,
                        Io* __restrict__ output, int heads,
                        int64_t query_row_stride, int64_t query_head_stride,
                        int64_t key_row_stride, int64_t key_head_stride,
@@ -85,8 +99,9 @@ __global__ void kernel(const Io* __restrict__ query,
   const int output_base = (row * heads + head) * kHeadDim;
 
   if (warp == 0) {
-    const int64_t append_offset = kv_offset(
-        block_table, physical_row, max_blocks, block_tokens, end - 1, heads, head);
+    const int64_t append_offset =
+        kv_offset(block_table, physical_row, max_blocks, block_tokens, end - 1,
+                  heads, head, total_slots, fault);
     reinterpret_cast<half2*>(key_cache + append_offset)[lane] =
         __floats2half2_rn(load_pair(append_key + key_base, lane).x,
                          load_pair(append_key + key_base, lane).y);
@@ -100,7 +115,8 @@ __global__ void kernel(const Io* __restrict__ query,
   for (int relative = warp; relative < length; relative += kWarps) {
     const float2 k = __half22float2(reinterpret_cast<const half2*>(
         key_cache + kv_offset(block_table, physical_row, max_blocks,
-                              block_tokens, start + relative, heads, head))[lane]);
+                              block_tokens, start + relative, heads, head,
+                              total_slots, fault))[lane]);
     float dot = warp_sum(q.x * k.x + q.y * k.y);
     if (lane == 0) {
       dot *= 0.125f;
@@ -135,8 +151,8 @@ __global__ void kernel(const Io* __restrict__ query,
   for (int relative = warp; relative < length; relative += kWarps) {
     const float2 value = __half22float2(reinterpret_cast<const half2*>(
         value_cache + kv_offset(block_table, physical_row, max_blocks,
-                                block_tokens, start + relative, heads,
-                                head))[lane]);
+                                block_tokens, start + relative, heads, head,
+                                total_slots, fault))[lane]);
     const float probability = scores[relative] * warp_data[kWarps];
     accumulator.x += probability * value.x;
     accumulator.y += probability * value.y;
@@ -161,7 +177,8 @@ void attention(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                torch::Tensor starts, torch::Tensor ends,
                torch::Tensor append_k, torch::Tensor append_v,
                torch::Tensor physical_rows, torch::Tensor block_table,
-               int64_t block_tokens, torch::Tensor output) {
+               int64_t block_tokens, torch::Tensor fault,
+               torch::Tensor output) {
   TORCH_CHECK(q.is_cuda() &&
               (q.scalar_type() == torch::kFloat16 ||
                q.scalar_type() == torch::kFloat32),
@@ -192,6 +209,13 @@ void attention(torch::Tensor q, torch::Tensor k, torch::Tensor v,
   TORCH_CHECK(q.dim() == 4 && q.size(1) == 1 && q.size(3) == kHeadDim,
               "query must have shape [B, 1, H, 64]");
   TORCH_CHECK(k.size(1) <= kMaxSequence, "sequence capacity exceeds 4096");
+  TORCH_CHECK(fault.is_cuda() && fault.scalar_type() == torch::kInt32 &&
+              fault.numel() == 1,
+              "fault flag must be one CUDA int32");
+  // Every slot the table may legally address. Blocks are numbered over the
+  // cache's flattened leading dimensions -- [rows, capacity, ...] and
+  // [blocks, block_tokens, ...] give the same product.
+  const int64_t total_slots = k.size(0) * k.size(1);
   c10::cuda::CUDAGuard guard(q.device());
   constexpr int threads = kWarps * 32;
   constexpr int shared_bytes =
@@ -207,6 +231,7 @@ void attention(torch::Tensor q, torch::Tensor k, torch::Tensor v,
         reinterpret_cast<const half*>(append_v.data_ptr<at::Half>()),
         physical_rows.data_ptr<int64_t>(), block_table.data_ptr<int64_t>(),
         static_cast<int>(block_table.size(1)), static_cast<int>(block_tokens),
+        total_slots, fault.data_ptr<int32_t>(),
         reinterpret_cast<half*>(output.data_ptr<at::Half>()), q.size(2),
         q.stride(0), q.stride(2), append_k.stride(0), append_k.stride(2),
         append_v.stride(0), append_v.stride(2));
@@ -219,6 +244,7 @@ void attention(torch::Tensor q, torch::Tensor k, torch::Tensor v,
         append_v.data_ptr<float>(), physical_rows.data_ptr<int64_t>(),
         block_table.data_ptr<int64_t>(),
         static_cast<int>(block_table.size(1)), static_cast<int>(block_tokens),
+        total_slots, fault.data_ptr<int32_t>(),
         output.data_ptr<float>(), q.size(2),
         q.stride(0), q.stride(2), append_k.stride(0), append_k.stride(2),
         append_v.stride(0), append_v.stride(2));

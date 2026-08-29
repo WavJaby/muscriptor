@@ -337,7 +337,7 @@ class TorchDenseBackend:
         if tables is not None:
             # OWNER ONLY. `SharedBlockTables` holds the mapping for every layer at once while `reset_state_rows` drives this method once per layer.
             # Unguarded, layer 1 released and re-took the pages layer 0 had just written, layer 2 did it to layer 1, and so on -- a prefill ended with 1 of 506 positions present and the model decoded against an empty cache.
-            # Output notes fell ~20x with every gate green (docs/output-collapse/README.md).
+            # Output notes fell ~20x with every gate green (the output-collapse incident).
             # Same guard already used three lines down for `valid_starts`: the same "shared state, per-layer call" hazard, which this site was not covered by.
             if state.get("shared_metadata_owner", True):
                 tables.release_rows(host)
@@ -551,7 +551,7 @@ class TorchDenseBackend:
         )
         # `valid_ends` because `maximum_end` is the batch maximum: a row
         # shorter than it holds no pages beyond its own end since A3, and the
-        # lookup raised there. See `docs/output-collapse/README.md` D1.
+        # lookup raised there (output-collapse D1).
         # `ranges` already masks that tail in attention, so reading it as zeros
         # changes no result -- it only stops the read from being illegal.
         row_ends = ranges.ends
@@ -723,6 +723,17 @@ class CudaContiguousBackend(TorchDenseBackend):
 
     def init_state(self, **kwargs) -> State:
         kwargs["dtype"] = self.cache_dtype or kwargs["dtype"]
+        device = kwargs["device"]
+        if getattr(device, "type", None) == "cuda":
+            # Eager, before any graph capture can happen: the kernel's fault
+            # flag must not be allocated inside a capture (it would live in
+            # that graph's private pool), and every decode session opens its
+            # state before its first decode step.
+            from muscriptor.modules.cuda_contiguous_attention import (
+                ensure_fault_flag,
+            )
+
+            ensure_fault_flag(device)
         return super().init_state(**kwargs)
 
     def complete_kv(self, k, v, state):

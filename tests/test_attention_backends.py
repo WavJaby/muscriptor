@@ -284,6 +284,120 @@ def test_cuda_contiguous_matches_dense_ragged_rows_and_appends():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_a_defective_block_table_entry_is_a_named_fault_not_silent_corruption():
+    """The kernel clamps an UNMAPPED or out-of-range entry and sets the fault
+    flag; `check_block_table_fault` turns it into the `IndexError` the dense
+    path raises on the same state. Both defect shapes share one unsigned
+    compare, so both are exercised; the clean run in between proves the flag
+    is consumed, not sticky."""
+    from muscriptor.modules.cuda_contiguous_attention import (
+        check_block_table_fault,
+        consume_block_table_fault,
+    )
+    from muscriptor.modules.paged_kv import UNMAPPED
+
+    torch.manual_seed(101)
+    device = torch.device("cuda")
+    backend = CudaContiguousBackend(cache_dtype=torch.float16)
+    state = backend.init_state(
+        batch_size=2,
+        sequence_length=64,
+        num_heads=2,
+        head_dim=64,
+        device=device,
+        dtype=torch.float32,
+    )
+    state["kv"].storage.normal_()
+    lengths = [40, 24]
+    state["row_offsets"] = torch.tensor(lengths, device=device)
+    state["valid_starts"] = torch.zeros(2, dtype=torch.long, device=device)
+    state["row_offsets_host"] = lengths.copy()
+    state["valid_starts_host"] = [0, 0]
+    arena = state["kv"]
+    consume_block_table_fault(device)
+
+    def attend_once():
+        q = torch.randn(2, 1, 2, 64, device=device)
+        k, v, ranges = backend.complete_kv(
+            torch.randn_like(q), torch.randn_like(q), state
+        )
+        return backend.attend(q, k, v, ranges)
+
+    attend_once()
+    check_block_table_fault(device)  # clean table: no fault to report
+
+    healthy = int(arena.table[0, 1])
+    arena.table[0, 1] = UNMAPPED  # row 0 reads positions 16..31 through it
+    attend_once()
+    with pytest.raises(IndexError, match="block-table"):
+        check_block_table_fault(device)
+
+    arena.table[0, 1] = healthy
+    attend_once()
+    check_block_table_fault(device)  # consumed, and a repaired table is clean
+
+    arena.table[0, 1] = arena.total_blocks + 7  # past the cache, not UNMAPPED
+    attend_once()
+    with pytest.raises(IndexError, match="block-table"):
+        check_block_table_fault(device)
+    arena.table[0, 1] = healthy
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_a_graph_replay_reports_a_block_table_fault_the_wrapper_cannot_see():
+    """The load-bearing half of the kernel fault check: a replay never
+    re-enters the Python wrapper, so only the device-side flag can see a table
+    corrupted between replays. The table tensor's address is baked into the
+    capture and its *contents* are what change -- exactly production's shape."""
+    from muscriptor.modules.cuda_contiguous_attention import (
+        check_block_table_fault,
+        consume_block_table_fault,
+    )
+    from muscriptor.modules.paged_kv import UNMAPPED
+
+    torch.manual_seed(103)
+    device = torch.device("cuda")
+    backend = CudaContiguousBackend(cache_dtype=torch.float16)
+    state = backend.init_state(
+        batch_size=2,
+        sequence_length=64,
+        num_heads=2,
+        head_dim=64,
+        device=device,
+        dtype=torch.float32,
+    )
+    state["kv"].storage.normal_()
+    lengths = [40, 24]
+    state["row_offsets"] = torch.tensor(lengths, device=device)
+    state["valid_starts"] = torch.zeros(2, dtype=torch.long, device=device)
+    state["row_offsets_host"] = lengths.copy()
+    state["valid_starts_host"] = [0, 0]
+    arena = state["kv"]
+    consume_block_table_fault(device)
+
+    q = torch.randn(2, 1, 2, 64, device=device)
+    append_k = torch.randn_like(q)
+    append_v = torch.randn_like(q)
+    k, v, ranges = backend.complete_kv(append_k, append_v, state)
+    backend.attend(q, k, v, ranges)  # warm: extension loaded, output cached
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        backend.attend(q, k, v, ranges)
+    graph.replay()
+    check_block_table_fault(device)  # healthy table: capture and replay clean
+
+    healthy = int(arena.table[0, 1])
+    arena.table[0, 1] = UNMAPPED
+    graph.replay()
+    with pytest.raises(IndexError, match="block-table"):
+        check_block_table_fault(device)
+
+    arena.table[0, 1] = healthy
+    graph.replay()
+    check_block_table_fault(device)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_contiguous_reads_packed_projection_views_without_cloning():
     torch.manual_seed(89)
     device = torch.device("cuda")

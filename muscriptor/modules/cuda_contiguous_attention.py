@@ -19,7 +19,72 @@ _outputs: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 # Bumped with every change to the kernel signature: the loader caches a
 # compiled binary by name, and a stale one is an argument-count crash at
 # best and silent wrong addressing at worst.
-_EXTENSION_NAME = "muscriptor_cuda_contiguous_attention_v5"
+_EXTENSION_NAME = "muscriptor_cuda_contiguous_attention_v6"
+
+# One fault flag per device, written by the kernel when a block-table entry
+# is UNMAPPED or past the cache (the access is clamped to slot 0 instead of
+# faulting -- a device-side fault poisons the CUDA context). Module-level so
+# the address is stable for the life of the process: a captured graph bakes
+# the pointer in, and every replay writes the same flag the eager path does.
+# That is what the Python-side check structurally cannot see -- replay never
+# re-enters this wrapper.
+_faults: dict[int, torch.Tensor] = {}
+
+
+def _fault_key(device: torch.device) -> int:
+    # `torch.device("cuda")` and `torch.device("cuda", 0)` are one card and
+    # must share one flag; a tensor's `.device` always carries the index, a
+    # caller's often does not.
+    return device.index if device.index is not None else torch.cuda.current_device()
+
+
+def ensure_fault_flag(device: torch.device) -> torch.Tensor:
+    """Allocate the device's fault flag, eagerly.
+
+    Called from `init_state` so allocation never happens inside a graph
+    capture -- a tensor allocated during capture lives in that graph's private
+    pool and dies with it, and this flag must outlive every graph.
+    """
+    key = _fault_key(device)
+    flag = _faults.get(key)
+    if flag is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "block-table fault flag must be allocated before graph capture"
+            )
+        flag = torch.zeros(1, dtype=torch.int32, device=device)
+        _faults[key] = flag
+    return flag
+
+
+def consume_block_table_fault(device: torch.device) -> int:
+    """Read and clear the kernel's fault flag. Synchronises; call it only
+    after a host read has already drained the stream (the token `tolist`)."""
+    if device.type != "cuda":
+        return 0
+    flag = _faults.get(_fault_key(device))
+    if flag is None:
+        return 0
+    count = int(flag.item())
+    if count:
+        flag.zero_()
+    return count
+
+
+def check_block_table_fault(device: torch.device) -> None:
+    """Raise if any native-attention access since the last check was clamped.
+
+    The kernel-side half of `_assert_rows_are_mapped`: it sees graph replays,
+    which the Python check cannot, and costs one 4-byte read where the Python
+    check costs a per-step host sync. It names no row -- rerun with
+    `MUSCRIPTOR_VALIDATE_BLOCK_TABLE=1` outside graph mode to get one.
+    """
+    if consume_block_table_fault(device):
+        raise IndexError(
+            "native attention read or wrote through an unmapped or "
+            "out-of-range block-table entry; the access was clamped and this "
+            "quantum's output is invalid"
+        )
 
 
 def _load_cached_extension():
@@ -95,15 +160,17 @@ def contiguous_varlen_attention(query, key_cache, value_cache, starts, ends,
         )
     _load_extension().attention(query, key_cache, value_cache, starts, ends,
                                 append_key, append_value, physical_rows,
-                                block_table, int(block_tokens), output)
+                                block_table, int(block_tokens),
+                                ensure_fault_flag(query.device), output)
     return output.transpose(1, 2)
 
 
-# Diagnostic only, 2026-08-24. The kernel has **no** `UNMAPPED` check: a `-1`
-# in the table becomes a negative offset and reads memory before the cache
-# base, so any table defect is silent corruption on this path while the dense
-# path raises `IndexError` on the same state. This makes the CUDA path report
-# it instead. Off by default -- it is a host-side sync per decode step.
+# Diagnostic, 2026-08-24. Since the v6 kernel the defect it hunts is detected
+# on device -- `kv_offset` clamps a bad entry and sets the fault flag, so a
+# table defect is a named failure rather than silent corruption, including
+# under graph replay. This check remains the *diagnosis* tool: the flag says
+# only that a fault happened, this names the row, positions and blocks. Off by
+# default -- it is a host-side sync per decode step.
 _VALIDATE_BLOCK_TABLE = os.environ.get("MUSCRIPTOR_VALIDATE_BLOCK_TABLE") == "1"
 
 
