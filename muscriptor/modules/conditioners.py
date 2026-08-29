@@ -210,15 +210,25 @@ class ClassConditioner(nn.Module):
         num_classes: int,
         output_dim: int,
         device: torch.device | str = "cpu",
+        minimum_length: int = 0,
     ):
         super().__init__()
         self.device = device
         self.embed = nn.Embedding(num_classes + 1, output_dim).to(device)
         self.pad_idx = 0
+        # Pad every tokenization to at least this many slots, not just to the
+        # batch maximum. With 0 the padded length depends on WHO ELSE is in
+        # the batch, and the pad embeddings participate in attention (the mask
+        # below is all ones) -- so the same row encoded alone and encoded
+        # beside a longer sibling produced different prepends, and therefore
+        # different outputs (R10). A fixed floor makes the prepend a property
+        # of the conditioner, so batch composition -- and any scheduling
+        # change that alters it -- stops reaching the output.
+        self.minimum_length = int(minimum_length)
 
     def tokenize(self, x: list[str | None]) -> torch.Tensor:
         int_x = [list(map(int, s.split())) if s is not None else [-1] for s in x]
-        max_len = max(len(xi) for xi in int_x)
+        max_len = max(self.minimum_length, *(len(xi) for xi in int_x))
         int_x = [xi + [-1] * (max_len - len(xi)) for xi in int_x]
         int_x = 1 + torch.LongTensor(int_x).to(self.device)
         return int_x

@@ -157,7 +157,16 @@ def _build_model(device: torch.device, cfg: _ModelConfig = _DEFAULT_CONFIG) -> L
         eps=1e-6,
         normalize_audio=False,
     )
-    inst_cond = ClassConditioner(num_classes=1000, output_dim=cfg.dim, device=device)
+    # Padded to the group vocabulary, not to the batch maximum: the prepend
+    # length is a model property, so batch composition -- and any scheduling
+    # change that alters it -- cannot reach the output (R10). The KV/position
+    # budget already reserves this bound (`_condition_span_bounds`).
+    inst_cond = ClassConditioner(
+        num_classes=1000,
+        output_dim=cfg.dim,
+        device=device,
+        minimum_length=len(MT3_FULL_PLUS_GROUP_NAMES),
+    )
     ds_cond = ClassConditioner(num_classes=4, output_dim=cfg.dim, device=device)
 
     condition_provider = ConditioningProvider(

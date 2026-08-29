@@ -1,17 +1,15 @@
 """Tests for muscriptor/modules/conditioners.py — CPU only."""
 
 import torch
-
 from muscriptor.modules.conditioners import (
+    ClassConditioner,
     ConditioningAttributes,
-    WavCondition,
     ConditioningProvider,
     MelSpectrogramConditioner,
-    ClassConditioner,
+    WavCondition,
     nullify_all_conditions,
     nullify_wav,
 )
-
 
 # ---------------------------------------------------------------------------
 # ConditioningAttributes
@@ -166,3 +164,40 @@ def test_nullify_all_conditions():
     assert result[0].text["prompt"] is None
     # original is untouched (deepcopy)
     assert attrs[0].wav["audio"].length.item() == 1600
+
+
+# ---------------------------------------------------------------------------
+# Fixed-floor class padding (R10)
+# ---------------------------------------------------------------------------
+
+
+def test_a_class_condition_pads_to_its_floor_not_to_its_batch():
+    """A row's padded width is the conditioner's, never its neighbours'.
+
+    Without the floor, `tokenize` pads to the batch maximum, so the same row
+    encoded alone and encoded beside a longer sibling gets different prepend
+    lengths -- and the pad embeddings attend (the mask is all ones), so the
+    outputs genuinely differ (R10). The floor makes width a property of the
+    conditioner; batch composition stops reaching the output."""
+    fixed = ClassConditioner(num_classes=10, output_dim=8, minimum_length=5)
+    alone = fixed.tokenize(["1 2"])
+    batched = fixed.tokenize(["1 2", "1 2 3 4"])
+    assert alone.shape[1] == 5
+    assert batched.shape[1] == 5
+    assert torch.equal(alone[0], batched[0])
+
+    # The hazard, pinned so the floor's absence stays a visible choice.
+    loose = ClassConditioner(num_classes=10, output_dim=8)
+    assert loose.tokenize(["1 2"]).shape[1] == 2
+    assert loose.tokenize(["1 2", "1 2 3 4"]).shape[1] == 4
+
+
+def test_the_transcription_model_floors_instrument_groups_at_the_vocabulary():
+    """The instrument conditioner ships with the vocabulary-sized floor, so a
+    production prepend never depends on which stems were batched together."""
+    from muscriptor.model_loading import _build_model
+    from muscriptor.tokenizer.mt3 import MT3_FULL_PLUS_GROUP_NAMES
+
+    model = _build_model(torch.device("cpu"))
+    conditioner = model.condition_provider.conditioners["instrument_group"]
+    assert conditioner.minimum_length == len(MT3_FULL_PLUS_GROUP_NAMES)
