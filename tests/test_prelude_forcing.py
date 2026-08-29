@@ -308,7 +308,7 @@ def test_second_chunk_prelude_is_forced(tokenizer):
         for ev in decode_model_tokens(
             iter(stream), tokenizer._vocab, lambda program: program
         )
-        if not isinstance(ev, ProgressEvent)
+        if isinstance(ev, NoteStartEvent | NoteEndEvent)
     ]
     assert len(events) == 2
     start, end = events

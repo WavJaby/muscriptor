@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
@@ -9,11 +10,14 @@ import torch
 
 from muscriptor.generation_anomaly import (
     DEFAULT_ANOMALY_CONFIG,
-    AnomalyMode,
     AnomalyMonitorConfig,
-    GenerationAnomalyMonitor,
-    MonitorDecision,
     MonitorSummary,
+)
+from muscriptor.generation_guard import (
+    GenerationGuard,
+    GenerationGuardConfig,
+    GuardDecision,
+    TokenBatchObserved,
 )
 from muscriptor.tokenizer.notes import Event
 
@@ -22,7 +26,7 @@ from muscriptor.tokenizer.notes import Event
 class MonitoredToken:
     token: int
     event: Event
-    decision: MonitorDecision
+    decision: GuardDecision
 
 
 class MonitoredGeneration(Iterator[MonitoredToken]):
@@ -34,21 +38,26 @@ class MonitoredGeneration(Iterator[MonitoredToken]):
         *,
         eos_id: int,
         vocab: Sequence[Event],
-        mode: AnomalyMode,
+        anomaly_detection: bool,
         config: AnomalyMonitorConfig = DEFAULT_ANOMALY_CONFIG,
         prompt_tokens: int = 0,
         allow_periodic_recovery: bool = True,
+        summary: MonitorSummary | None = None,
     ) -> None:
-        self._steps = iter(steps)
+        self._step_sources = deque((iter(steps),))
         self._eos_id = eos_id
         self._vocab = vocab
         self._prompt_tokens = prompt_tokens
         self._seen_tokens = 0
-        self._monitor = GenerationAnomalyMonitor(
-            mode,
-            config,
-            allow_periodic_recovery=allow_periodic_recovery,
+        self._guard = GenerationGuard(
+            GenerationGuardConfig(
+                mode="diagnostics" if anomaly_detection else "off",
+                role="primary",
+                anomaly=config,
+                allow_periodic_recovery=allow_periodic_recovery,
+            )
         )
+        self._summary = summary
         self.ended = False
 
     def __iter__(self) -> MonitoredGeneration:
@@ -56,7 +65,14 @@ class MonitoredGeneration(Iterator[MonitoredToken]):
 
     def __next__(self) -> MonitoredToken:
         while True:
-            step = next(self._steps)
+            while self._step_sources:
+                try:
+                    step = next(self._step_sources[0])
+                    break
+                except StopIteration:
+                    self._step_sources.popleft()
+            else:
+                raise StopIteration
             token = int(step[0])
             if token == self._eos_id:
                 self.ended = True
@@ -64,16 +80,30 @@ class MonitoredGeneration(Iterator[MonitoredToken]):
             self._seen_tokens += 1
             event = self._vocab[token]
             decision = (
-                self._monitor.observe(event)
+                self._guard.dispatch(TokenBatchObserved((event,)))
                 if self._seen_tokens > self._prompt_tokens
-                else MonitorDecision("continue")
+                and self._summary is None
+                else GuardDecision("continue")
             )
             return MonitoredToken(token, event, decision)
 
+    def extend(self, steps: Iterable[torch.Tensor]) -> None:
+        """Append continuation steps while preserving anomaly-monitor state."""
+        if self.ended:
+            raise ValueError("cannot extend generation after EOS")
+        self._step_sources.append(iter(steps))
+
     def finalize(self) -> MonitorSummary:
-        return self._monitor.finalize(self.ended)
+        summary = self._summary or self._guard.anomaly_summary(self.ended)
+        assert summary is not None
+        return summary
+
+    def set_summary(self, summary: MonitorSummary | None) -> None:
+        if summary is not None:
+            self._summary = summary
 
     def close(self) -> None:
-        close = getattr(self._steps, "close", None)
-        if close is not None:
-            close()
+        while self._step_sources:
+            close = getattr(self._step_sources.popleft(), "close", None)
+            if close is not None:
+                close()
