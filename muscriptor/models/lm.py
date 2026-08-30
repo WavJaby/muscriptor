@@ -36,6 +36,15 @@ from muscriptor.modules.transformer import RowCanonicalLinear, StreamingTransfor
 logger = logging.getLogger(__name__)
 ConditionTensors = dict[str, ConditionType]
 
+# Every token id at or above this is out of vocabulary and must never be
+# sampled. NOT `self.card`: `card` is the checkpoint's output width (1393 for
+# small, 1395 for medium/large) while the event vocabulary is one size for all
+# of them -- `len(build_event_vocab(1001))`, the tokenizer's own construction.
+# Masking at `card` would be an empty slice and would let the 1395-wide
+# variants emit the two ids their vocabulary does not define. Gated by
+# `test_event_vocabulary_size_matches_the_logit_mask`.
+EVENT_VOCAB_SIZE = 1393
+
 
 def _at_last_position(
     values: torch.Tensor, last_index: torch.Tensor | None
@@ -420,7 +429,26 @@ class LMModel(nn.Module):
             self._last_position_index = None
 
         logits = _at_last_position(logits, last_index).float()  # [B, card]
-        logits[:, 1393:] = -torch.inf  # mask reserved / OOV tokens
+        self._finalize_logits(
+            logits,
+            forbidden_tokens,
+            temporal_shift_values,
+            temporal_floors,
+        )
+        return (logits, hidden) if return_hidden else logits
+
+    def _finalize_logits(
+        self,
+        logits: torch.Tensor,
+        forbidden_tokens: torch.Tensor | None,
+        temporal_shift_values: torch.Tensor | None,
+        temporal_floors: torch.Tensor | None,
+    ) -> None:
+        """In-place logit masking shared by the dense and packed-ragged
+        forwards. One route: a mask applied on only one of them would make
+        packed and unpacked prefill sample differently while each stayed
+        self-consistent."""
+        logits[:, EVENT_VOCAB_SIZE:] = -torch.inf
         if forbidden_tokens is not None:
             if forbidden_tokens.dtype == torch.bool:
                 if forbidden_tokens.shape != logits.shape:
@@ -435,7 +463,6 @@ class LMModel(nn.Module):
             temporal_shift_values,
             temporal_floors,
         )
-        return (logits, hidden) if return_hidden else logits
 
     @staticmethod
     def _mask_temporal_logits(
@@ -521,22 +548,78 @@ class LMModel(nn.Module):
             logits = all_logits
             hidden = all_hidden if return_hidden else None
 
-        logits[:, 1393:] = -torch.inf
-        if forbidden_tokens is not None:
-            if forbidden_tokens.dtype == torch.bool:
-                if forbidden_tokens.shape != logits.shape:
-                    raise ValueError(
-                        "per-row forbidden token mask must match [batch, card]"
-                    )
-                logits.masked_fill_(forbidden_tokens, -torch.inf)
-            else:
-                logits[:, forbidden_tokens] = -torch.inf
-        self._mask_temporal_logits(
+        self._finalize_logits(
             logits,
+            forbidden_tokens,
             temporal_shift_values,
             temporal_floors,
         )
         return (logits, hidden) if return_hidden else logits
+
+    @staticmethod
+    def _sample_from_logits(
+        logits: torch.Tensor,
+        *,
+        use_sampling: bool,
+        temp: float,
+        top_k: int,
+        top_p: float,
+        sample_mask: torch.Tensor | None,
+        generator: torch.Generator | None,
+        sampling_seeds: torch.Tensor | None,
+        sampling_positions: torch.Tensor | None,
+    ) -> torch.Tensor:  # [B]
+        """Logits -> one token a row. The ONE route: packed-ragged prefill and
+        decode both land here, and a drift between two copies would leave each
+        path self-consistent -> the O1 equivalence instrument cannot see it."""
+        if not (use_sampling and temp > 0.0):
+            return torch.argmax(logits, dim=-1)  # [B]
+        probs = torch.softmax(logits / temp, dim=-1)
+        if sampling_seeds is not None or sampling_positions is not None:
+            if sampling_seeds is None or sampling_positions is None:
+                raise ValueError(
+                    "sampling seeds and positions must be provided together"
+                )
+            sampled_tokens = utils.sample_from_probs_seeded(
+                probs,
+                sampling_seeds,
+                sampling_positions,
+                top_p=top_p,
+                top_k=top_k,
+            )[:, 0]
+        else:
+            sampled_tokens = utils.sample_from_probs(
+                probs,
+                top_p=top_p,
+                top_k=top_k,
+                generator=generator,
+            )[:, 0]
+        if sample_mask is None:
+            return sampled_tokens
+        # Per-row opt-out of sampling. Greedy is computed for the whole batch:
+        # the mask is a device tensor, so branching on it would sync.
+        return torch.where(sample_mask, sampled_tokens, torch.argmax(logits, dim=-1))
+
+    @staticmethod
+    def _append_traces(
+        trace_collectors,
+        trace_active,
+        trace_contexts,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        next_tokens: torch.Tensor,
+    ) -> None:
+        """Host-side trace fan-out. Caller checks `tracing` -- this runs a
+        Python loop per row and must not be entered when nothing collects."""
+        for row, collector in enumerate(trace_collectors):
+            if collector is None or (trace_active is not None and not trace_active[row]):
+                continue
+            collector.append(
+                hidden[row : row + 1],
+                logits[row : row + 1],
+                next_tokens[row : row + 1],
+                context=trace_contexts[row] if trace_contexts else (),
+            )
 
     def _sample_next_token(
         self,
@@ -589,56 +672,17 @@ class LMModel(nn.Module):
             logits, hidden = computed
         else:
             logits = computed
-        if use_sampling and temp > 0.0:
-            probs = torch.softmax(logits / temp, dim=-1)
-            if sample_mask is None:
-                if sampling_seeds is not None or sampling_positions is not None:
-                    if sampling_seeds is None or sampling_positions is None:
-                        raise ValueError(
-                            "sampling seeds and positions must be provided together"
-                        )
-                    next_tokens = utils.sample_from_probs_seeded(
-                        probs,
-                        sampling_seeds,
-                        sampling_positions,
-                        top_p=top_p,
-                        top_k=top_k,
-                    )[:, 0]
-                else:
-                    next_tokens = utils.sample_from_probs(
-                        probs,
-                        top_p=top_p,
-                        top_k=top_k,
-                        generator=generator,
-                    )[:, 0]
-            else:
-                greedy_tokens = torch.argmax(logits, dim=-1)
-                if sampling_seeds is not None or sampling_positions is not None:
-                    if sampling_seeds is None or sampling_positions is None:
-                        raise ValueError(
-                            "sampling seeds and positions must be provided together"
-                        )
-                    sampled_tokens = utils.sample_from_probs_seeded(
-                        probs,
-                        sampling_seeds,
-                        sampling_positions,
-                        top_p=top_p,
-                        top_k=top_k,
-                    )[:, 0]
-                else:
-                    sampled_tokens = utils.sample_from_probs(
-                        probs,
-                        top_p=top_p,
-                        top_k=top_k,
-                        generator=generator,
-                    )[:, 0]
-                next_tokens = torch.where(
-                    sample_mask,
-                    sampled_tokens,
-                    greedy_tokens,
-                )
-        else:
-            next_tokens = torch.argmax(logits, dim=-1)  # [B]
+        next_tokens = self._sample_from_logits(
+            logits,
+            use_sampling=use_sampling,
+            temp=temp,
+            top_k=top_k,
+            top_p=top_p,
+            sample_mask=sample_mask,
+            generator=generator,
+            sampling_seeds=sampling_seeds,
+            sampling_positions=sampling_positions,
+        )
         if margin_out is not None:
             # The chosen-token margin, written here so the logits never leave
             # this call. Pure tensor arithmetic, which is what lets a recovery
@@ -683,14 +727,14 @@ class LMModel(nn.Module):
                     context=context,
                 )
         if tracing:
-            for row, collector in enumerate(trace_collectors):
-                if collector is None or (trace_active is not None and not trace_active[row]):
-                    continue
-                collector.append(
-                    hidden[row : row + 1], logits[row : row + 1],
-                    next_tokens[row : row + 1],
-                    context=trace_contexts[row] if trace_contexts else (),
-                )
+            self._append_traces(
+                trace_collectors,
+                trace_active,
+                trace_contexts,
+                hidden,
+                logits,
+                next_tokens,
+            )
         return next_tokens  # [B]
 
     def _sample_next_token_ragged(
@@ -730,68 +774,26 @@ class LMModel(nn.Module):
             logits, hidden = computed
         else:
             logits = computed
-        if use_sampling and temp > 0.0:
-            probs = torch.softmax(logits / temp, dim=-1)
-            if sample_mask is None:
-                if sampling_seeds is not None or sampling_positions is not None:
-                    if sampling_seeds is None or sampling_positions is None:
-                        raise ValueError(
-                            "sampling seeds and positions must be provided together"
-                        )
-                    next_tokens = utils.sample_from_probs_seeded(
-                        probs,
-                        sampling_seeds,
-                        sampling_positions,
-                        top_p=top_p,
-                        top_k=top_k,
-                    )[:, 0]
-                else:
-                    next_tokens = utils.sample_from_probs(
-                        probs,
-                        top_p=top_p,
-                        top_k=top_k,
-                        generator=generator,
-                    )[:, 0]
-            else:
-                greedy_tokens = torch.argmax(logits, dim=-1)
-                if sampling_seeds is not None or sampling_positions is not None:
-                    if sampling_seeds is None or sampling_positions is None:
-                        raise ValueError(
-                            "sampling seeds and positions must be provided together"
-                        )
-                    sampled_tokens = utils.sample_from_probs_seeded(
-                        probs,
-                        sampling_seeds,
-                        sampling_positions,
-                        top_p=top_p,
-                        top_k=top_k,
-                    )[:, 0]
-                else:
-                    sampled_tokens = utils.sample_from_probs(
-                        probs,
-                        top_p=top_p,
-                        top_k=top_k,
-                        generator=generator,
-                    )[:, 0]
-                next_tokens = torch.where(
-                    sample_mask,
-                    sampled_tokens,
-                    greedy_tokens,
-                )
-        else:
-            next_tokens = torch.argmax(logits, dim=-1)
+        next_tokens = self._sample_from_logits(
+            logits,
+            use_sampling=use_sampling,
+            temp=temp,
+            top_k=top_k,
+            top_p=top_p,
+            sample_mask=sample_mask,
+            generator=generator,
+            sampling_seeds=sampling_seeds,
+            sampling_positions=sampling_positions,
+        )
         if tracing:
-            for row, collector in enumerate(trace_collectors):
-                if collector is None or (
-                    trace_active is not None and not trace_active[row]
-                ):
-                    continue
-                collector.append(
-                    hidden[row : row + 1],
-                    logits[row : row + 1],
-                    next_tokens[row : row + 1],
-                    context=trace_contexts[row] if trace_contexts else (),
-                )
+            self._append_traces(
+                trace_collectors,
+                trace_active,
+                trace_contexts,
+                hidden,
+                logits,
+                next_tokens,
+            )
         return next_tokens
 
     # ------------------------------------------------------------------

@@ -11,7 +11,9 @@ at known offsets.  No magic context manager, no implicit per-module storage.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 from torch import nn
@@ -173,6 +175,47 @@ def bind_continuous_decode_metadata(model_state: ModelState) -> None:
             state["block_tables"] = tables
 
 
+#: Stateful submodules per model root; see `_stateful_modules`.
+_STATEFUL_MODULES: "WeakKeyDictionary[nn.Module, tuple[StatefulModule, ...]]" = (
+    WeakKeyDictionary()
+)
+
+
+def _stateful_modules(model: nn.Module) -> tuple["StatefulModule", ...]:
+    """Every stateful submodule under `model`, walked once per root.
+
+    Four functions here drove the same `named_modules()` filter by hand, and
+    the walk is per call: `increment_state_rows` runs it every eager step and
+    every replayed token. `grow_state_rows` removed its own walk by asking the
+    state instead -- these four cannot, because they call a method ON each
+    module, so the walk is cached rather than deleted.
+
+    Cached on the root, never on the names: `init_states` may be re-run on a
+    different subtree and re-stamp `_module_absolute_name`, so the name is
+    read at call time and only the module set is remembered. A model's module
+    set does not change after it is loaded, which is what makes that safe.
+    """
+    cached = _STATEFUL_MODULES.get(model)
+    if cached is None:
+        cached = tuple(
+            module
+            for _name, module in model.named_modules()
+            if isinstance(module, StatefulModule)
+        )
+        _STATEFUL_MODULES[model] = cached
+    return cached
+
+
+def _named_states(
+    model: nn.Module, model_state: ModelState
+) -> "Iterator[tuple[StatefulModule, dict]]":
+    """Each stateful module beside the slot `init_states` gave it."""
+    for module in _stateful_modules(model):
+        name = module._module_absolute_name
+        if name is not None:
+            yield module, model_state[name]
+
+
 def select_state_rows(
     model_state: ModelState,
     rows: torch.Tensor,
@@ -197,12 +240,8 @@ def increment_steps(
     to look up its slot, so this works on subtrees even when ``init_states``
     was called on a different root.
     """
-    for _, module in model.named_modules():
-        if (
-            isinstance(module, StatefulModule)
-            and module._module_absolute_name is not None
-        ):
-            module.increment_step(model_state[module._module_absolute_name], increment)
+    for module, state in _named_states(model, model_state):
+        module.increment_step(state, increment)
 
 
 def block_tables(model_state: ModelState) -> "SharedBlockTables | None":
@@ -264,17 +303,8 @@ def reset_state_rows(
     """
     if rows.ndim != 1:
         raise ValueError("rows must be a one-dimensional tensor")
-    for _, module in model.named_modules():
-        if (
-            isinstance(module, StatefulModule)
-            and module._module_absolute_name is not None
-        ):
-            module.reset_rows(
-                model_state[module._module_absolute_name],
-                rows,
-                offset=offset,
-                host_rows=host_rows,
-            )
+    for module, state in _named_states(model, model_state):
+        module.reset_rows(state, rows, offset=offset, host_rows=host_rows)
 
 
 def increment_state_rows(
@@ -288,17 +318,8 @@ def increment_state_rows(
     """Advance selected rows while inactive physical slots stay frozen."""
     if rows.ndim != 1:
         raise ValueError("rows must be a one-dimensional tensor")
-    for _, module in model.named_modules():
-        if (
-            isinstance(module, StatefulModule)
-            and module._module_absolute_name is not None
-        ):
-            module.increment_rows(
-                model_state[module._module_absolute_name],
-                rows,
-                increment=increment,
-                host_rows=host_rows,
-            )
+    for module, state in _named_states(model, model_state):
+        module.increment_rows(state, rows, increment=increment, host_rows=host_rows)
 
 
 def copy_state_rows(
@@ -322,17 +343,12 @@ def copy_state_rows(
         raise ValueError("state row indices must be one-dimensional tensors")
     if destination_rows.shape != source_rows.shape:
         raise ValueError("source and destination row counts must match")
-    for _, module in model.named_modules():
-        if (
-            isinstance(module, StatefulModule)
-            and module._module_absolute_name is not None
-        ):
-            name = module._module_absolute_name
-            module.copy_rows_from(
-                model_state[name],
-                source_state[name],
-                destination_rows,
-                source_rows,
-                destination_host_rows,
-                source_host_rows,
-            )
+    for module, state in _named_states(model, model_state):
+        module.copy_rows_from(
+            state,
+            source_state[module._module_absolute_name],
+            destination_rows,
+            source_rows,
+            destination_host_rows,
+            source_host_rows,
+        )

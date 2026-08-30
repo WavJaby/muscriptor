@@ -258,3 +258,17 @@ def test_every_start_has_exactly_one_end():
     end_ids = {e.start_event_index for e in ends}
     assert start_ids == end_ids
     assert len(start_ids) == len(starts), "indices must be unique"
+
+
+def test_event_vocabulary_size_matches_the_logit_mask():
+    """`lm.EVENT_VOCAB_SIZE` is the tokenizer's vocabulary, not a model card.
+
+    Derived independently here: the mask forbids every id the tokenizer does
+    not define, and the 1395-card checkpoints define two ids past the end of
+    it. Nothing else asserts the two stay in step -- a vocabulary change that
+    missed the constant would silently forbid real tokens.
+    """
+    from muscriptor.models.lm import EVENT_VOCAB_SIZE
+    from muscriptor.tokenizer.mt3 import MT3Tokenizer
+
+    assert len(MT3Tokenizer()._vocab) == EVENT_VOCAB_SIZE
