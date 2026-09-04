@@ -65,7 +65,7 @@ def test_chunk_metrics_are_scale_normalized_without_instrument_ranges(tokenizer)
     model = type("Model", (), {"_tokenizer": tokenizer})()
 
     metrics = measure_chunk_quality(
-        model,
+        model._tokenizer,
         tokens,
         0.0,
         0.0,

@@ -380,7 +380,7 @@ def _restart_chain_candidate(
     tokens = encode_note_events(events, 1001)
     model = type("Model", (), {"_tokenizer": tokenizer})()
     metrics = measure_chunk_quality(
-        model,
+        model._tokenizer,
         tokens,
         0.0,
         0.0,
@@ -388,7 +388,7 @@ def _restart_chain_candidate(
         generated_tokens=len(tokens),
     )
     collapse = locate_restart_chain_collapse(
-        model,
+        model._tokenizer,
         tokens,
         0.0,
         0.0,
@@ -443,7 +443,7 @@ def test_restart_chain_locator_returns_one_coherent_episode(tokenizer):
     model = type("Model", (), {"_tokenizer": tokenizer})()
 
     evidence = locate_restart_chain_collapse(
-        model,
+        model._tokenizer,
         tokens,
         0.0,
         0.0,
@@ -480,7 +480,7 @@ def test_restart_chain_locator_does_not_combine_unrelated_maxima(tokenizer):
     tokens = encode_note_events(events, 1001)
     model = type("Model", (), {"_tokenizer": tokenizer})()
     metrics = measure_chunk_quality(
-        model,
+        model._tokenizer,
         tokens,
         0.0,
         0.0,
@@ -492,7 +492,7 @@ def test_restart_chain_locator_does_not_combine_unrelated_maxima(tokenizer):
     assert metrics.max_adjacent_same_pitch_restart_chain == 7
     assert metrics.max_synchronized_restarts == 2
     assert locate_restart_chain_collapse(
-        model,
+        model._tokenizer,
         tokens,
         0.0,
         0.0,

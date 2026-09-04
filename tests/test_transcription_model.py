@@ -33,21 +33,6 @@ from muscriptor.utils.beats import BeatDetectionError
 EOS = 99
 
 
-def test_transcribe_rejects_unknown_recovery_selection():
-    model = SimpleNamespace(
-        _resolve_batch_size=lambda batch_size, forcing: 1,
-    )
-
-    with pytest.raises(ValueError, match="invalid recovery selection policy"):
-        list(
-            TranscriptionModel.transcribe(
-                model,
-                "unused.wav",
-                _recovery_selection="unknown",
-            )
-        )
-
-
 def test_concurrent_iterators_route_nested_diagnostics_per_call():
     barrier = threading.Barrier(2)
     streams = [io.StringIO(), io.StringIO()]

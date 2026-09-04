@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from muscriptor.model_protocol import TokenizerProtocol
 from muscriptor.overlap import OverlapMatch, OverlapWindow, match_note_events
 from muscriptor.tokenizer.notes import DRUM_PROGRAM, NoteEvent
 
@@ -23,7 +24,7 @@ class PromptPlan:
 
 
 def plan_prompt(
-    tokenizer,
+    tokenizer: TokenizerProtocol,
     open_keys: list[tuple[int, int]],
     replay: list[NoteEvent],
     seek: float,
@@ -64,7 +65,7 @@ def plan_prompt(
 
 
 def forcing_prompt_plan(
-    model,
+    tokenizer: TokenizerProtocol,
     open_keys: list[tuple[int, int]],
     previous_tokens: list[int],
     previous_seek: float,
@@ -80,14 +81,14 @@ def forcing_prompt_plan(
         []
         if overlap_window is None
         else note_events_in_range(
-            model,
+            tokenizer,
             previous_tokens,
             previous_seek,
             seek,
             seek + overlap_window.replay_seconds,
         )
     )
-    plan = plan_prompt(model._tokenizer, open_keys, replay, seek, max_gen_len)
+    plan = plan_prompt(tokenizer, open_keys, replay, seek, max_gen_len)
     logger = stderr_logger or logging.getLogger("muscriptor.stderr")
     if plan.dropped_event_count:
         logger.warning(
@@ -116,7 +117,7 @@ def forcing_prompt_plan(
 
 
 def forcing_prompt_ids(
-    model,
+    tokenizer: TokenizerProtocol,
     open_keys: list[tuple[int, int]],
     previous_tokens: list[int],
     previous_seek: float,
@@ -128,7 +129,7 @@ def forcing_prompt_ids(
 ) -> list[int]:
     return list(
         forcing_prompt_plan(
-            model,
+            tokenizer,
             open_keys,
             previous_tokens,
             previous_seek,
@@ -142,7 +143,7 @@ def forcing_prompt_ids(
 
 
 def has_continuity_evidence(
-    model,
+    tokenizer: TokenizerProtocol,
     reference_tokens: list[int],
     reference_seek: float,
     seek: float,
@@ -152,26 +153,26 @@ def has_continuity_evidence(
     end = seek + overlap_window.overlap_seconds
     return bool(
         note_events_in_range(
-            model,
+            tokenizer,
             reference_tokens,
             reference_seek,
             seek,
             end,
         )
-        or open_keys_at(model, reference_tokens, reference_seek, seek)
-        or open_keys_at(model, reference_tokens, reference_seek, end)
+        or open_keys_at(tokenizer, reference_tokens, reference_seek, seek)
+        or open_keys_at(tokenizer, reference_tokens, reference_seek, end)
     )
 
 
 def note_events_in_range(
-    model,
+    tokenizer: TokenizerProtocol,
     tokens: list[int],
     chunk_seek: float,
     start: float,
     end: float,
 ) -> list[NoteEvent]:
     """Decode raw semantic events in the half-open absolute-time range."""
-    frame_rate = model._tokenizer.frame_rate
+    frame_rate = tokenizer.frame_rate
     start_tick = round(chunk_seek * frame_rate)
     tick = start_tick
     program: int | None = None
@@ -179,7 +180,7 @@ def note_events_in_range(
     in_prologue = True
     events: list[NoteEvent] = []
     for token in tokens:
-        event = model._tokenizer._vocab[token]
+        event = tokenizer._vocab[token]
         if in_prologue:
             if event.type == "tie":
                 in_prologue = False
@@ -206,13 +207,13 @@ def note_events_in_range(
 
 
 def open_keys_at(
-    model,
+    tokenizer: TokenizerProtocol,
     tokens: list[int],
     chunk_seek: float,
     target_time: float,
 ) -> list[tuple[int, int]]:
     """Return notes open immediately before an absolute target time."""
-    frame_rate = model._tokenizer.frame_rate
+    frame_rate = tokenizer.frame_rate
     tick = round(chunk_seek * frame_rate)
     target_tick = round(target_time * frame_rate)
     program: int | None = None
@@ -220,7 +221,7 @@ def open_keys_at(
     in_prologue = True
     open_keys: set[tuple[int, int]] = set()
     for token in tokens:
-        event = model._tokenizer._vocab[token]
+        event = tokenizer._vocab[token]
         if in_prologue:
             if event.type == "tie":
                 in_prologue = False
@@ -247,7 +248,7 @@ def open_keys_at(
 
 
 def match_verification(
-    model,
+    tokenizer: TokenizerProtocol,
     reference_tokens: list[int],
     reference_seek: float,
     candidate_tokens: list[int],
@@ -257,14 +258,14 @@ def match_verification(
 ) -> OverlapMatch:
     """Compare decoded events and sustained-note state in one interval."""
     reference = note_events_in_range(
-        model,
+        tokenizer,
         reference_tokens,
         reference_seek,
         start,
         end,
     )
     candidate = note_events_in_range(
-        model,
+        tokenizer,
         candidate_tokens,
         candidate_seek,
         start,
@@ -275,7 +276,7 @@ def match_verification(
         candidate,
         reference_open_start=set(
             open_keys_at(
-                model,
+                tokenizer,
                 reference_tokens,
                 reference_seek,
                 start,
@@ -283,7 +284,7 @@ def match_verification(
         ),
         candidate_open_start=set(
             open_keys_at(
-                model,
+                tokenizer,
                 candidate_tokens,
                 candidate_seek,
                 start,
@@ -291,7 +292,7 @@ def match_verification(
         ),
         reference_open_end=set(
             open_keys_at(
-                model,
+                tokenizer,
                 reference_tokens,
                 reference_seek,
                 end,
@@ -299,7 +300,7 @@ def match_verification(
         ),
         candidate_open_end=set(
             open_keys_at(
-                model,
+                tokenizer,
                 candidate_tokens,
                 candidate_seek,
                 end,
@@ -309,7 +310,7 @@ def match_verification(
 
 
 def resolve_overlap_window(
-    model,
+    tokenizer: TokenizerProtocol,
     reference_tokens: list[int],
     reference_seek: float,
     seek: float,
@@ -326,20 +327,20 @@ def resolve_overlap_window(
         verification_start = seek + base.replay_seconds - extension
         verification_end = seek + base.overlap_seconds
         events = note_events_in_range(
-            model,
+            tokenizer,
             reference_tokens,
             reference_seek,
             verification_start,
             verification_end,
         )
         open_start = open_keys_at(
-            model,
+            tokenizer,
             reference_tokens,
             reference_seek,
             verification_start,
         )
         open_end = open_keys_at(
-            model,
+            tokenizer,
             reference_tokens,
             reference_seek,
             verification_end,
@@ -354,7 +355,7 @@ def resolve_overlap_window(
 
 
 def canonicalize_tokens(
-    model,
+    tokenizer: TokenizerProtocol,
     tokens: list[int],
     source_seek: float,
     output_seek: float,
@@ -362,19 +363,19 @@ def canonicalize_tokens(
 ) -> list[int]:
     """Rebase a shifted recovery result onto canonical chunk ownership."""
     open_keys = open_keys_at(
-        model,
+        tokenizer,
         tokens,
         source_seek,
         output_seek,
     )
     events = note_events_in_range(
-        model,
+        tokenizer,
         tokens,
         source_seek,
         output_seek,
         output_end,
     )
-    return model._tokenizer.overlap_prompt_token_ids(
+    return tokenizer.overlap_prompt_token_ids(
         open_keys,
         events,
         output_seek,

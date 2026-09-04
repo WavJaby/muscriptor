@@ -8,6 +8,7 @@ from statistics import median
 from threading import Lock
 
 from muscriptor.generation_position import GenerationPosition
+from muscriptor.model_protocol import TokenizerProtocol
 from muscriptor.tokenizer.notes import DRUM_PROGRAM, NoteEvent
 
 
@@ -103,7 +104,7 @@ class _PositionedNoteEvent:
 
 
 def locate_restart_chain_collapse(
-    model,
+    tokenizer: TokenizerProtocol,
     tokens: list[int],
     source_seek: float,
     ownership_start: float,
@@ -124,7 +125,7 @@ def locate_restart_chain_collapse(
     if not 0 <= prompt_tokens <= len(tokens):
         raise ValueError("prompt_tokens must be within the token sequence")
     positioned, frontiers, active_at_start = _positioned_note_events(
-        model,
+        tokenizer,
         tokens,
         source_seek,
         ownership_start,
@@ -207,7 +208,7 @@ def locate_restart_chain_collapse(
 
 
 def _positioned_note_events(
-    model,
+    tokenizer: TokenizerProtocol,
     tokens: list[int],
     source_seek: float,
     ownership_start: float,
@@ -220,7 +221,7 @@ def _positioned_note_events(
 ]:
     from muscriptor import overlap_runtime
 
-    frame_rate = model._tokenizer.frame_rate
+    frame_rate = tokenizer.frame_rate
     start_tick = round(source_seek * frame_rate)
     tick = start_tick
     shift_value: int | None = None
@@ -230,7 +231,7 @@ def _positioned_note_events(
     active_at_start = {
         key
         for key in overlap_runtime.open_keys_at(
-            model,
+            tokenizer,
             tokens,
             source_seek,
             ownership_start,
@@ -240,7 +241,7 @@ def _positioned_note_events(
     positioned: list[_PositionedNoteEvent] = []
     frontiers: list[GenerationPosition] = []
     for token_index, token in enumerate(tokens):
-        event = model._tokenizer._vocab[token]
+        event = tokenizer._vocab[token]
         if in_prologue:
             if event.type == "tie":
                 in_prologue = False
@@ -332,7 +333,7 @@ class ChunkQualityHistory:
 
 
 def measure_chunk_quality(
-    model,
+    tokenizer: TokenizerProtocol,
     tokens: list[int],
     source_seek: float,
     ownership_start: float,
@@ -345,7 +346,7 @@ def measure_chunk_quality(
 
     duration = max(0.01, ownership_end - ownership_start)
     events = overlap_runtime.note_events_in_range(
-        model,
+        tokenizer,
         tokens,
         source_seek,
         ownership_start,
@@ -354,7 +355,7 @@ def measure_chunk_quality(
     open_start = {
         key
         for key in overlap_runtime.open_keys_at(
-            model,
+            tokenizer,
             tokens,
             source_seek,
             ownership_start,
@@ -427,7 +428,7 @@ def measure_chunk_quality(
     event_count = note_on_count + drum_hit_count
     canonical_tokens = len(
         overlap_runtime.canonicalize_tokens(
-            model,
+            tokenizer,
             tokens,
             source_seek,
             ownership_start,

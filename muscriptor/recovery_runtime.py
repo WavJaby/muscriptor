@@ -49,6 +49,7 @@ from muscriptor.generation_guard import (
     OverlapVerificationDetector,
     VerifyReady,
 )
+from muscriptor.model_protocol import ModelProtocol, TokenizerProtocol
 from muscriptor.model_trace import ModelTraceCollector
 from muscriptor.modules.conditioners import ConditioningAttributes
 from muscriptor.monitored_generation import MonitoredGeneration
@@ -243,7 +244,7 @@ def _guard_action_reason(findings: tuple[GuardFinding, ...]) -> str | None:
 
 
 def _evaluate_chunk_quality(
-    model,
+    tokenizer: TokenizerProtocol,
     tokens: list[int],
     source_seek: float,
     ownership_start: float,
@@ -259,7 +260,7 @@ def _evaluate_chunk_quality(
     AdaptiveChunkQualityAssessment,
 ]:
     metrics = measure_chunk_quality(
-        model,
+        tokenizer,
         tokens,
         source_seek,
         ownership_start,
@@ -272,7 +273,7 @@ def _evaluate_chunk_quality(
         guard_config.chunk_quality,
     )
     restart_chain_collapse = locate_restart_chain_collapse(
-        model,
+        tokenizer,
         tokens,
         source_seek,
         ownership_start,
@@ -483,7 +484,7 @@ def run_recovery_candidates(
 
 
 def prepare_recovery_candidates(
-    model: TranscriptionModel,
+    model: ModelProtocol,
     requests: tuple[RecoveryCandidateSpec, ...],
 ) -> tuple[PreparedRecoveryCandidate, ...]:
     """Validate specs against the executing model and bind margin collection.
@@ -566,7 +567,7 @@ def complete_recovery_candidate(
 
 
 def forcing_stream(
-    self,
+    model: ModelProtocol,
     all_conditions: list[ConditioningAttributes] | None,
     seek_times: list[float],
     wav: torch.Tensor,
@@ -614,7 +615,7 @@ def forcing_stream(
     if recovery_selection not in {"checkpoint", "completed_quality"}:
         raise ValueError("invalid recovery selection policy")
     recovery_enabled = recovery
-    eos_id = self._tokenizer.eos_id
+    eos_id = model._tokenizer.eos_id
     primary_guard = GenerationGuardConfig(
         mode="recovery" if anomaly_detection else "off",
         role="primary",
@@ -641,7 +642,7 @@ def forcing_stream(
         chunk_quality_history = ChunkQualityHistory(
             primary_guard.chunk_quality.history_size
         )
-    tracker = OpenNoteTracker(self._tokenizer._vocab, self._tokenizer.frame_rate)
+    tracker = OpenNoteTracker(model._tokenizer._vocab, model._tokenizer.frame_rate)
     previous_tokens: list[int] = []
     previous_seek = 0.0
     total = len(seek_times)
@@ -678,7 +679,7 @@ def forcing_stream(
         resolved_window = overlap_window
         if chunk_index > 0 and overlap_window is not None and overlap_detection:
             if not overlap_runtime.has_continuity_evidence(
-                self,
+                model._tokenizer,
                 previous_tokens,
                 previous_seek,
                 condition_origin,
@@ -687,7 +688,7 @@ def forcing_stream(
                 resolved_window = None
             else:
                 resolved_window = overlap_runtime.resolve_overlap_window(
-                    self,
+                    model._tokenizer,
                     previous_tokens,
                     previous_seek,
                     condition_origin,
@@ -721,13 +722,13 @@ def forcing_stream(
             chunk = wav[:, start : start + segment_samples]
             if chunk.shape[-1] < segment_samples:
                 chunk = F.pad(chunk, (0, segment_samples - chunk.shape[-1]))
-            condition = self._build_conditions(chunk, instrument_group)[0]
+            condition = model._build_conditions(chunk, instrument_group)[0]
 
         prompt_plan = overlap_runtime.PromptPlan((), 0, 0, 0, 0)
         prompt_ids: list[int] = []
         if chunk_index > 0:
             prompt_plan = overlap_runtime.forcing_prompt_plan(
-                self,
+                model._tokenizer,
                 tracker.open_keys(),
                 previous_tokens,
                 previous_seek,
@@ -749,7 +750,7 @@ def forcing_stream(
             else seek
         )
         verification_end_shift = round(
-            (verification_end - seek) * self._tokenizer.frame_rate
+            (verification_end - seek) * model._tokenizer.frame_rate
         )
 
         chunk_tokens: list[int] = []
@@ -761,7 +762,7 @@ def forcing_stream(
         primary_guard_findings: tuple[GuardFinding, ...] = ()
         deferred_primary_handle: object | None = None
         if defer_generation and chunk_index == 0 and first_chunk_model is not None:
-            vocab = tuple(self._tokenizer._vocab)
+            vocab = tuple(model._tokenizer._vocab)
             bootstrap_result = yield RecoveryCandidateSpec(
                 candidate_name="bootstrap",
                 request=GenerationRequest(
@@ -792,7 +793,7 @@ def forcing_stream(
                             (
                                 RecoveryClaimMember(
                                     "primary",
-                                    getattr(self, "_model_name", None),
+                                    getattr(model, "_model_name", None),
                                 ),
                                 RecoveryClaimMember("recovery"),
                             )
@@ -801,7 +802,7 @@ def forcing_stream(
                         else None
                     ),
                 ),
-                expected_frame_rate=self._tokenizer.frame_rate,
+                expected_frame_rate=model._tokenizer.frame_rate,
                 target_model=first_chunk_model,
                 model_role="recovery",
                 collect_shift_margins=True,
@@ -838,7 +839,7 @@ def forcing_stream(
         elif defer_generation:
             checkpoint_token_ids = (
                 checkpoint_shift_tokens(
-                    self._tokenizer._vocab, verification_end_shift
+                    model._tokenizer._vocab, verification_end_shift
                 )
                 if checkpoint_generation
                 and recovery_enabled
@@ -870,9 +871,9 @@ def forcing_stream(
                 trace_context=(*trace_context_prefix, "primary", chunk_index),
                 sampling_seed=None,
                 guard_config=primary_guard,
-                guard_vocab=tuple(self._tokenizer._vocab),
+                guard_vocab=tuple(model._tokenizer._vocab),
                 temporal_grammar=TemporalGrammarConfig.from_vocab(
-                    tuple(self._tokenizer._vocab),
+                    tuple(model._tokenizer._vocab),
                     tuple(prompt_ids),
                     checkpoint_token_ids,
                 ),
@@ -904,11 +905,11 @@ def forcing_stream(
             deferred_primary_handle = primary_result.resident_handle
         else:
             primary_steps = route_iterator(
-                self._model.generate(
+                model._model.generate(
                     prompt=(
                         torch.tensor(
                             [prompt_ids],
-                            device=self._device,
+                            device=model._device,
                             dtype=torch.long,
                         )
                         if prompt_ids
@@ -933,7 +934,7 @@ def forcing_stream(
         primary_generation = MonitoredGeneration(
             primary_steps,
             eos_id=eos_id,
-            vocab=self._tokenizer._vocab,
+            vocab=model._tokenizer._vocab,
             anomaly_detection=anomaly_detection,
             config=anomaly_config,
             prompt_tokens=len(prompt_ids),
@@ -959,7 +960,7 @@ def forcing_stream(
                 and event.value >= verification_end_shift
             ):
                 primary_match = overlap_runtime.match_verification(
-                    self,
+                    model._tokenizer,
                     previous_tokens,
                     previous_seek,
                     chunk_tokens,
@@ -1029,7 +1030,7 @@ def forcing_stream(
             primary_chunk_findings,
             primary_chunk_assessment,
         ) = _evaluate_chunk_quality(
-            self,
+            model._tokenizer,
             chunk_tokens,
             seek,
             ownership_start,
@@ -1051,7 +1052,7 @@ def forcing_stream(
         if primary_match is None:
             primary_match = (
                 overlap_runtime.match_verification(
-                    self,
+                    model._tokenizer,
                     previous_tokens,
                     previous_seek,
                     chunk_tokens,
@@ -1082,13 +1083,13 @@ def forcing_stream(
                 chunk_tokens,
                 len(prompt_ids),
                 ended,
-                self._tokenizer._vocab,
+                model._tokenizer._vocab,
                 verification_match=primary_match,
                 allow_missing_eos=(
                     primary_handle is not None and primary_hard_reason is None
                 ),
                 forced_invalid_reason=primary_hard_reason,
-                model_name=getattr(self, "_model_name", None),
+                model_name=getattr(model, "_model_name", None),
                 sampling=use_sampling,
                 condition_seek_time=seek,
                 chunk_quality=(
@@ -1125,25 +1126,25 @@ def forcing_stream(
                     shifted_chunk,
                     (0, segment_samples - shifted_chunk.shape[-1]),
                 )
-            shifted_condition = self._build_conditions(
+            shifted_condition = model._build_conditions(
                 shifted_chunk,
                 instrument_group,
             )[0]
             shifted_open = overlap_runtime.open_keys_at(
-                self,
+                model._tokenizer,
                 previous_tokens,
                 previous_seek,
                 shifted_seek,
             )
             extended_replay = overlap_runtime.note_events_in_range(
-                self,
+                model._tokenizer,
                 previous_tokens,
                 previous_seek,
                 shifted_seek,
                 verification_start,
             )
             shifted_prompt_plan = overlap_runtime.plan_prompt(
-                self._tokenizer,
+                model._tokenizer,
                 shifted_open,
                 extended_replay,
                 shifted_seek,
@@ -1168,7 +1169,7 @@ def forcing_stream(
                 if secondary_recovery_shifted
                 else prompt_plan.padded_tokens
             )
-            vocab = tuple(self._tokenizer._vocab)
+            vocab = tuple(model._tokenizer._vocab)
             forbidden_ids = (
                 tuple(int(token) for token in forbidden_tokens.tolist())
                 if forbidden_tokens is not None
@@ -1178,7 +1179,7 @@ def forcing_stream(
                 vocab,
                 round(
                     (verification_end - secondary_seek)
-                    * self._tokenizer.frame_rate
+                    * model._tokenizer.frame_rate
                 ),
             )
             secondary_request = RecoveryCandidateSpec(
@@ -1205,9 +1206,9 @@ def forcing_stream(
                         vocab, tuple(secondary_prompt_ids), secondary_checkpoint
                     ),
                 ),
-                expected_frame_rate=self._tokenizer.frame_rate,
+                expected_frame_rate=model._tokenizer.frame_rate,
                 target_model=(
-                    getattr(self, "_model_name", None)
+                    getattr(model, "_model_name", None)
                     if secondary_sampling
                     else None
                 ),
@@ -1217,7 +1218,7 @@ def forcing_stream(
                 vocab,
                 round(
                     (verification_end - shifted_seek)
-                    * self._tokenizer.frame_rate
+                    * model._tokenizer.frame_rate
                 ),
             )
             shifted_request = RecoveryCandidateSpec(
@@ -1244,8 +1245,8 @@ def forcing_stream(
                         vocab, tuple(shifted_prompt_ids), shifted_checkpoint
                     ),
                 ),
-                expected_frame_rate=self._tokenizer.frame_rate,
-                target_model=getattr(self, "_model_name", None),
+                expected_frame_rate=model._tokenizer.frame_rate,
+                target_model=getattr(model, "_model_name", None),
                 model_role="primary",
             )
 
@@ -1268,12 +1269,12 @@ def forcing_stream(
                 shifted_result, external_secondary = recovery_results
             else:
                 shifted_result = run_recovery_candidate(
-                    self,
+                    model,
                     shifted_request,
                     stdout_logger=stdout_logger,
                 )
                 external_secondary = run_recovery_candidate(
-                    self,
+                    model,
                     secondary_request,
                     stdout_logger=stdout_logger,
                 )
@@ -1295,12 +1296,12 @@ def forcing_stream(
                 )
                 prompt_length = len(request.prompt_ids)
                 checkpoint_shift = round(
-                    (verification_end - origin) * self._tokenizer.frame_rate
+                    (verification_end - origin) * model._tokenizer.frame_rate
                 )
                 evaluation_tokens, reached_checkpoint = (
                     _candidate_checkpoint_prefix(
                         full_tokens,
-                        self._tokenizer._vocab,
+                        model._tokenizer._vocab,
                         checkpoint_shift,
                     )
                 )
@@ -1310,9 +1311,9 @@ def forcing_stream(
                     evaluation_tokens,
                     prompt_length,
                     result.emitted_eos if not reached_checkpoint else False,
-                    self._tokenizer._vocab,
+                    model._tokenizer._vocab,
                     verification_match=overlap_runtime.match_verification(
-                        self,
+                        model._tokenizer,
                         previous_tokens,
                         previous_seek,
                         evaluation_tokens,
@@ -1382,7 +1383,7 @@ def forcing_stream(
                     primary_chunk_findings,
                     primary_chunk_assessment,
                 ) = _evaluate_chunk_quality(
-                    self,
+                    model._tokenizer,
                     chunk_tokens,
                     seek,
                     ownership_start,
@@ -1397,10 +1398,10 @@ def forcing_stream(
                     chunk_tokens,
                     len(prompt_ids),
                     ended,
-                    self._tokenizer._vocab,
+                    model._tokenizer._vocab,
                     verification_match=primary_match,
                     forced_invalid_reason=primary_hard_reason,
-                    model_name=getattr(self, "_model_name", None),
+                    model_name=getattr(model, "_model_name", None),
                     sampling=use_sampling,
                     condition_seek_time=seek,
                     chunk_quality=primary_chunk_quality,
@@ -1486,7 +1487,7 @@ def forcing_stream(
                     state.tokens,
                     state.prompt_length,
                     state.ended,
-                    self._tokenizer._vocab,
+                    model._tokenizer._vocab,
                     verification_match=checkpoint_candidate.verification_match,
                     forced_invalid_reason=state.abort_reason,
                     model_name=checkpoint_candidate.model_name,
@@ -1506,7 +1507,7 @@ def forcing_stream(
                         candidate_findings,
                         candidate_assessment,
                     ) = _evaluate_chunk_quality(
-                        self,
+                        model._tokenizer,
                         state.tokens,
                         state.origin,
                         ownership_start,
@@ -1529,7 +1530,7 @@ def forcing_stream(
                         state.tokens,
                         state.prompt_length,
                         state.ended,
-                        self._tokenizer._vocab,
+                        model._tokenizer._vocab,
                         verification_match=(
                             checkpoint_candidate.verification_match
                         ),
@@ -1589,7 +1590,7 @@ def forcing_stream(
                         state.evaluation_tokens,
                         state.prompt_length,
                         False,
-                        self._tokenizer._vocab,
+                        model._tokenizer._vocab,
                         verification_match=checkpoint.verification_match,
                         forced_invalid_reason="not_resumed_after_checkpoint",
                         model_name=checkpoint.model_name,
@@ -1673,7 +1674,7 @@ def forcing_stream(
                         continue
                     candidate_frontier_time = (
                         frontier_origin
-                        + frontier.shift_value / self._tokenizer.frame_rate
+                        + frontier.shift_value / model._tokenizer.frame_rate
                     )
                     candidate_end = min(
                         next_seek or audio_duration,
@@ -1697,7 +1698,7 @@ def forcing_stream(
                     selected_reference_origin = frontier_origin
                     selected_reference_end = safe_frontier_time
                     selected_tokens = overlap_runtime.canonicalize_tokens(
-                        self,
+                        model._tokenizer,
                         selected_reference_tokens,
                         selected_reference_origin,
                         ownership_start,
@@ -1721,7 +1722,7 @@ def forcing_stream(
             # with no prompt, so it costs a full chunk on the larger model.
             # Disabling it makes that chunk a discard instead.
             if selected_name is None and fresh_reanchor:
-                fresh_vocab = tuple(self._tokenizer._vocab)
+                fresh_vocab = tuple(model._tokenizer._vocab)
                 fresh_request = RecoveryCandidateSpec(
                     candidate_name="fresh_reanchor",
                     request=GenerationRequest(
@@ -1756,7 +1757,7 @@ def forcing_stream(
                             fresh_vocab, (), ()
                         ),
                     ),
-                    expected_frame_rate=self._tokenizer.frame_rate,
+                    expected_frame_rate=model._tokenizer.frame_rate,
                     target_model=fresh_reanchor_model,
                     model_role="recovery",
                 )
@@ -1764,7 +1765,7 @@ def forcing_stream(
                     fresh_result = yield fresh_request
                 else:
                     fresh_result = run_recovery_candidate(
-                        self,
+                        model,
                         fresh_request,
                         stdout_logger=stdout_logger,
                     )
@@ -1788,7 +1789,7 @@ def forcing_stream(
                     fresh_tokens,
                     0,
                     fresh_ended,
-                    self._tokenizer._vocab,
+                    model._tokenizer._vocab,
                     verification_match=match_note_events([], []),
                     forced_invalid_reason=fresh_forced_reason,
                     model_name=fresh_result.model_name,
@@ -1808,7 +1809,7 @@ def forcing_stream(
                         fresh_findings,
                         fresh_assessment,
                     ) = _evaluate_chunk_quality(
-                        self,
+                        model._tokenizer,
                         fresh_tokens,
                         ownership_start,
                         ownership_start,
@@ -1823,7 +1824,7 @@ def forcing_stream(
                         fresh_tokens,
                         0,
                         fresh_ended,
-                        self._tokenizer._vocab,
+                        model._tokenizer._vocab,
                         verification_match=match_note_events([], []),
                         forced_invalid_reason=_critical_guard_reason(
                             fresh_findings
@@ -1859,7 +1860,7 @@ def forcing_stream(
                     if fresh_reanchor
                     else "fresh_reanchor_disabled_chunk_discarded"
                 )
-                selected_tokens = self._tokenizer.tie_section_token_ids([])
+                selected_tokens = model._tokenizer.tie_section_token_ids([])
                 selected_origin = ownership_start
                 ended = True
                 accepted_chunk_quality = None
@@ -1907,7 +1908,7 @@ def forcing_stream(
                     selected_reference_end,
                 )
                 selected_tokens = overlap_runtime.canonicalize_tokens(
-                    self,
+                    model._tokenizer,
                     selected_tokens,
                     selected_origin,
                     ownership_start,
@@ -1930,16 +1931,16 @@ def forcing_stream(
             if overlap_probe_enabled:
                 primary_checkpoint, _ = _candidate_checkpoint_prefix(
                     chunk_tokens,
-                    self._tokenizer._vocab,
+                    model._tokenizer._vocab,
                     verification_end_shift,
                 )
                 probe_candidates = [
                     build_overlap_probe_stream(
                         "primary",
                         chunk_tokens,
-                        self._tokenizer._vocab,
+                        model._tokenizer._vocab,
                         origin=seek,
-                        frame_rate=self._tokenizer.frame_rate,
+                        frame_rate=model._tokenizer.frame_rate,
                         window_start=ownership_start,
                         window_end=verification_end,
                         prompt_tokens=len(prompt_ids),
@@ -1950,9 +1951,9 @@ def forcing_stream(
                     build_overlap_probe_stream(
                         name,
                         state.tokens,
-                        self._tokenizer._vocab,
+                        model._tokenizer._vocab,
                         origin=state.origin,
-                        frame_rate=self._tokenizer.frame_rate,
+                        frame_rate=model._tokenizer.frame_rate,
                         window_start=ownership_start,
                         window_end=verification_end,
                         prompt_tokens=state.prompt_length,
@@ -1965,9 +1966,9 @@ def forcing_stream(
                         build_overlap_probe_stream(
                             "fresh_reanchor",
                             fresh_tokens,
-                            self._tokenizer._vocab,
+                            model._tokenizer._vocab,
                             origin=ownership_start,
-                            frame_rate=self._tokenizer.frame_rate,
+                            frame_rate=model._tokenizer.frame_rate,
                             window_start=ownership_start,
                             window_end=verification_end,
                         )
@@ -1979,9 +1980,9 @@ def forcing_stream(
                     reference=build_overlap_probe_stream(
                         "reference",
                         previous_tokens,
-                        self._tokenizer._vocab,
+                        model._tokenizer._vocab,
                         origin=previous_seek,
-                        frame_rate=self._tokenizer.frame_rate,
+                        frame_rate=model._tokenizer.frame_rate,
                         window_start=ownership_start,
                         window_end=verification_end,
                     ),
@@ -2042,7 +2043,7 @@ def forcing_stream(
                 selected_name = "primary"
                 selection_reason = "primary_legal_recovery_disabled"
             else:
-                selected_tokens = self._tokenizer.tie_section_token_ids([])
+                selected_tokens = model._tokenizer.tie_section_token_ids([])
                 selected_reference_tokens = selected_tokens
                 selected_reference_origin = ownership_start
                 selected_reference_end = min(
@@ -2095,7 +2096,7 @@ def forcing_stream(
                 audio_duration,
             )
             selected_tokens = overlap_runtime.canonicalize_tokens(
-                self,
+                model._tokenizer,
                 selected_tokens,
                 condition_origin,
                 ownership_start,
@@ -2189,7 +2190,7 @@ def forcing_stream(
                 replay_seconds=resolved_window.replay_seconds,
                 verification_seconds=resolved_window.verification_seconds,
                 match=overlap_runtime.match_verification(
-                    self,
+                    model._tokenizer,
                     previous_tokens,
                     previous_seek,
                     selected_reference_tokens or selected_tokens,

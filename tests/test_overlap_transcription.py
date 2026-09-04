@@ -8,12 +8,13 @@ import torch
 from muscriptor import overlap_runtime, recovery_runtime
 from muscriptor.chunk_quality import ChunkQualityHistory
 from muscriptor.events import ChunkBoundary, ProgressEvent, decode_model_tokens
-from muscriptor.generation_anomaly import GenerationAnomalyEvent
+from muscriptor.generation_anomaly import DEFAULT_ANOMALY_CONFIG, GenerationAnomalyEvent
 from muscriptor.generation_batch import (
     GenerationControlRequest,
     GenerationControlResult,
     GenerationRequest,
     GenerationResult,
+    resolve_generation_requests,
 )
 from muscriptor.generation_guard import (
     DEFAULT_HARD_PITCH_ENVELOPE,
@@ -34,6 +35,7 @@ from muscriptor.recovery_runtime import (
     RecoveryCandidateSpec,
     _ShiftMarginCollector,
     checkpoint_shift_tokens,
+    forcing_stream,
     run_recovery_candidate,
     run_recovery_candidates,
 )
@@ -42,6 +44,93 @@ from muscriptor.tokenizer.notes import NoteEvent, TieNoteEvent
 from muscriptor.transcription_model import TranscriptionModel
 
 from tests.encode_helpers import encode_index_map, encode_note_events, note_event2event
+
+
+def _forcing_token_stream(
+    model,
+    all_conditions,
+    seek_times,
+    wav,
+    instrument_group,
+    *,
+    batch_size=1,
+    prelude_forcing=True,
+    max_gen_len=256,
+    use_sampling=False,
+    temperature=1.0,
+    cfg_coef=1.0,
+    no_eos_is_ok=True,
+    beam_size=1,
+    forbidden_tokens=None,
+    overlap_window=None,
+    anomaly_detection=True,
+    overlap_detection=True,
+    recovery=True,
+    recovery_shift_seconds=1.0,
+    recovery_selection="checkpoint",
+    secondary_recovery_shifted=False,
+    anomaly_config=DEFAULT_ANOMALY_CONFIG,
+    recovery_seed=0,
+    stdout_logger=None,
+    stderr_logger=None,
+    _defer_generation=False,
+    _checkpoint_generation=False,
+    _trace_collector=None,
+    _trace_context_prefix=(),
+    _first_chunk_model=None,
+    _fresh_reanchor_model=None,
+    _fresh_reanchor=True,
+    _chunk_quality_history=None,
+    _hard_pitch_envelope=None,
+    _overlap_probe=False,
+):
+    """Drive `forcing_stream` the way a caller-supplied plan does.
+
+    `transcribe` no longer knows these arguments -- a plan carries them -- so
+    the tests below name them here instead. `batch_size`/`prelude_forcing`
+    stay in the signature because a plan *is* the ordered single-chunk
+    schedule; passing anything else would not reach this code path.
+    """
+    assert batch_size == 1 and prelude_forcing, "a plan runs one chunk at a time"
+    stream = forcing_stream(
+        model,
+        all_conditions,
+        seek_times,
+        wav,
+        instrument_group,
+        max_gen_len,
+        use_sampling,
+        temperature,
+        cfg_coef,
+        no_eos_is_ok,
+        beam_size,
+        forbidden_tokens,
+        overlap_window,
+        anomaly_detection,
+        overlap_detection,
+        recovery,
+        recovery_shift_seconds,
+        recovery_selection,
+        secondary_recovery_shifted,
+        anomaly_config,
+        recovery_seed,
+        stdout_logger,
+        stderr_logger,
+        _defer_generation,
+        _checkpoint_generation,
+        _trace_collector,
+        _trace_context_prefix,
+        _first_chunk_model,
+        _fresh_reanchor_model,
+        _chunk_quality_history,
+        _hard_pitch_envelope,
+        _overlap_probe,
+        fresh_reanchor=_fresh_reanchor,
+    )
+    if not _defer_generation:
+        stream = resolve_generation_requests(model, stream, stdout_logger=stdout_logger)
+    return stream
+
 
 _MAX_SHIFT_STEPS = 1001
 _INDEX = encode_index_map(_MAX_SHIFT_STEPS)
@@ -137,7 +226,8 @@ def _run_stream(
     model._model = SimpleNamespace(generate=generate)
     total_samples = round((max(seek_times) + 5.0) * 16000)
     stream = list(
-        model._generate_token_stream(
+        _forcing_token_stream(
+        model,
             [object()] * len(seek_times),
             seek_times,
             torch.zeros(1, total_samples),
@@ -297,7 +387,8 @@ def test_deferred_fresh_reanchor_is_standalone_larger_model_request(tokenizer):
     incomplete = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS)
     fresh = encode_note_events([_note(0.3, 64)], _MAX_SHIFT_STEPS)
     model = _bare_model(tokenizer)
-    stream = model._generate_token_stream(
+    stream = _forcing_token_stream(
+        model,
         ["condition"],
         [0.0],
         torch.zeros(1, 5 * 16000),
@@ -407,7 +498,8 @@ def _drive_deferred_policy(
 ):
     incomplete = encode_note_events([_note(0.2, 60)], _MAX_SHIFT_STEPS)
     model = _bare_model(tokenizer)
-    stream = model._generate_token_stream(
+    stream = _forcing_token_stream(
+        model,
         ["condition"] * len(seek_times),
         list(seek_times),
         torch.zeros(1, round((seek_times[-1] + 5.0) * 16000)),
@@ -834,7 +926,9 @@ def test_empty_reference_reanchors_without_overlap_or_phase_shift(tokenizer):
     ) + [_EOS]
     model = _bare_model(tokenizer)
     assert len(
-        overlap_runtime.note_events_in_range(model, chunk1, 4.0, 8.0, 9.0)
+        overlap_runtime.note_events_in_range(
+            model._tokenizer, chunk1, 4.0, 8.0, 9.0
+        )
     ) >= 4
 
     stream, prompts = _run_stream(
@@ -899,7 +993,8 @@ def test_dynamic_verify_expands_only_until_reference_evidence_is_sufficient(
     model = _bare_model(tokenizer)
     reference = encode_note_events(events, _MAX_SHIFT_STEPS)
 
-    resolved = model._resolve_overlap_window(
+    resolved = overlap_runtime.resolve_overlap_window(
+        model._tokenizer,
         reference,
         0.0,
         4.0,
@@ -915,13 +1010,15 @@ def test_dynamic_verify_stops_at_point_eight_with_low_reference_evidence(tokeniz
     model = _bare_model(tokenizer)
     reference = encode_note_events([_drum(4.70, 38)], _MAX_SHIFT_STEPS)
 
-    resolved = model._resolve_overlap_window(
+    resolved = overlap_runtime.resolve_overlap_window(
+        model._tokenizer,
         reference,
         0.0,
         4.0,
         DEFAULT_OVERLAP_WINDOW,
     )
-    evidence = model._match_verification(
+    evidence = overlap_runtime.match_verification(
+        model._tokenizer,
         reference,
         0.0,
         reference,
@@ -943,13 +1040,15 @@ def test_dynamic_verify_counts_open_state_at_start_and_end(tokenizer):
         _MAX_SHIFT_STEPS,
     )
 
-    resolved = model._resolve_overlap_window(
+    resolved = overlap_runtime.resolve_overlap_window(
+        model._tokenizer,
         reference,
         0.0,
         4.0,
         DEFAULT_OVERLAP_WINDOW,
     )
-    match = model._match_verification(
+    match = overlap_runtime.match_verification(
+        model._tokenizer,
         reference,
         0.0,
         reference,
@@ -1165,7 +1264,8 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
     wav = torch.arange(8 * 16000, dtype=torch.float32).unsqueeze(0)
 
     stream = list(
-        model._generate_token_stream(
+        _forcing_token_stream(
+        model,
             original_conditions,
             [0.0, 4.0],
             wav,
@@ -1267,7 +1367,7 @@ def test_recovery_buffers_primary_and_emits_selected_candidate(tokenizer):
         for item in stream[boundary_index + 1 : next_boundary_index]
         if isinstance(item, int)
     ]
-    canonical = model._note_events_in_range(chunk1_tokens, 4.0, 4.0, 9.0)
+    canonical = overlap_runtime.note_events_in_range(model._tokenizer, chunk1_tokens, 4.0, 4.0, 9.0)
     assert _note(3.20, 55) not in canonical
     assert _drum(4.35, 50) in canonical
     assert _drum(4.45, 36) in canonical
@@ -1299,7 +1399,8 @@ def test_first_chunk_has_no_untrained_absolute_profile_rejection(tokenizer):
     model._model = SimpleNamespace(generate=generate)
     model._build_conditions = lambda chunk, instrument_group=None: ["condition"]
     stream = list(
-        model._generate_token_stream(
+        _forcing_token_stream(
+        model,
             ["condition"],
             [0.0],
             torch.zeros(1, 5 * 16000),
@@ -1333,14 +1434,15 @@ def test_first_chunk_has_no_untrained_absolute_profile_rejection(tokenizer):
     emitted = [
         item for item in stream[boundary_index + 1 :] if isinstance(item, int)
     ]
-    notes = model._note_events_in_range(emitted, 0.0, 0.0, 5.0)
+    notes = overlap_runtime.note_events_in_range(model._tokenizer, emitted, 0.0, 0.0, 5.0)
     assert notes == burst
 
 
 def test_deferred_bootstrap_declares_maximum_recovery_claim(tokenizer):
     model = _bare_model(tokenizer)
     model._model_name = "small"
-    stream = model._generate_token_stream(
+    stream = _forcing_token_stream(
+        model,
         ["condition"],
         [0.0],
         torch.zeros(1, 5 * 16000),
@@ -1391,7 +1493,8 @@ def test_chunk_quality_history_is_shared_across_region_calls(tokenizer):
 
         model._model = SimpleNamespace(generate=generate)
         stream = list(
-            model._generate_token_stream(
+            _forcing_token_stream(
+        model,
                 ["condition"],
                 [0.0],
                 torch.zeros(1, 5 * 16000),
@@ -1480,7 +1583,8 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
     wav = torch.arange(17 * 16000, dtype=torch.float32).unsqueeze(0)
 
     stream = list(
-        model._generate_token_stream(
+        _forcing_token_stream(
+        model,
             ["chunk-4", "chunk-8", "chunk-12"],
             [4.0, 8.0, 12.0],
             wav,
@@ -1546,10 +1650,12 @@ def test_shifted_recovery_reflows_remaining_chunks(tokenizer):
         for item in stream[reflow_index + 1 : following_index]
         if isinstance(item, int)
     ]
-    recovered_events = model._note_events_in_range(
+    recovered_events = overlap_runtime.note_events_in_range(
+        model._tokenizer,
         recovered_tokens, 8.0, 8.0, 12.0
     )
-    reflowed_events = model._note_events_in_range(
+    reflowed_events = overlap_runtime.note_events_in_range(
+        model._tokenizer,
         reflow_tokens, 10.3, 10.3, 13.3
     )
     assert _drum(10.40, 65) not in recovered_events
@@ -1592,7 +1698,8 @@ def test_good_early_checkpoint_continues_primary_through_tail_and_eos(tokenizer)
     model = _bare_model(tokenizer)
     model._model = SimpleNamespace(generate=generate)
     stream = list(
-        model._generate_token_stream(
+        _forcing_token_stream(
+        model,
             ["chunk-0-condition", "chunk-1-condition"],
             [0.0, 4.0],
             torch.zeros(1, 9 * 16000),
@@ -1638,7 +1745,8 @@ def test_deferred_checkpoint_resumes_resident_primary_without_replaying_prefix(
         start_time=4.0,
     )[1:] + [boundary, tail_shift, tail_drum]
     model = _bare_model(tokenizer)
-    stream = model._generate_token_stream(
+    stream = _forcing_token_stream(
+        model,
         ["chunk-0-condition", "chunk-1-condition"],
         [0.0, 4.0],
         torch.zeros(1, 9 * 16000),
@@ -1727,7 +1835,8 @@ def test_checkpoint_fallback_resumes_primary_to_eos_before_commit(tokenizer):
     )[1:] + [boundary, _INDEX[("shift", 120)], _INDEX[("drum", 50)]]
     model = _bare_model(tokenizer)
     model._build_conditions = lambda chunk, instrument_group=None: ["shifted"]
-    stream = model._generate_token_stream(
+    stream = _forcing_token_stream(
+        model,
         ["chunk-0", "chunk-1"],
         [0.0, 4.0],
         torch.zeros(1, 9 * 16000),
@@ -1866,7 +1975,8 @@ def test_invalid_recoveries_discard_chunk_without_resuming_primary(tokenizer):
     model._model = SimpleNamespace(generate=generate)
     model._build_conditions = lambda chunk, instrument_group=None: ["shifted-condition"]
     stream = list(
-        model._generate_token_stream(
+        _forcing_token_stream(
+        model,
             ["chunk-0-condition", "chunk-1-condition", "chunk-2-condition"],
             [0.0, 4.0, 8.0],
             torch.zeros(1, 13 * 16000),
@@ -1911,7 +2021,7 @@ def test_invalid_recoveries_discard_chunk_without_resuming_primary(tokenizer):
         if isinstance(item, int)
     ]
     assert chunk1_tokens == tokenizer.tie_section_token_ids([])
-    canonical = model._note_events_in_range(chunk1_tokens, 4.0, 4.0, 9.0)
+    canonical = overlap_runtime.note_events_in_range(model._tokenizer, chunk1_tokens, 4.0, 4.0, 9.0)
     assert canonical == []
 
 
@@ -1972,7 +2082,8 @@ def test_disabling_fresh_reanchor_discards_without_generating_it(tokenizer):
     model._model = SimpleNamespace(generate=generate)
     model._build_conditions = lambda chunk, instrument_group=None: ["shifted-condition"]
     stream = list(
-        model._generate_token_stream(
+        _forcing_token_stream(
+        model,
             ["chunk-0-condition", "chunk-1-condition", "chunk-2-condition"],
             [0.0, 4.0, 8.0],
             torch.zeros(1, 13 * 16000),
@@ -2082,7 +2193,8 @@ def test_all_missing_eos_discards_chunk_in_both_eos_modes(tokenizer):
             "shifted-condition"
         ]
         stream = list(
-            model._generate_token_stream(
+            _forcing_token_stream(
+        model,
                 ["chunk-0-condition", "chunk-1-condition"],
                 [0.0, 4.0],
                 torch.zeros(1, 9 * 16000),
@@ -2238,7 +2350,8 @@ def test_transcription_verification_includes_open_state_at_both_boundaries(
         start_time=4.0,
     )
 
-    match = model._match_verification(
+    match = overlap_runtime.match_verification(
+        model._tokenizer,
         reference,
         4.0,
         candidate,
@@ -2271,7 +2384,8 @@ def test_open_end_state_is_immediately_before_half_open_verify_boundary(tokenize
         start_time=4.0,
     )
 
-    match = model._match_verification(
+    match = overlap_runtime.match_verification(
+        model._tokenizer,
         reference,
         4.0,
         candidate,
@@ -2309,7 +2423,8 @@ def test_forcing_prompt_excludes_verification_boundary(tokenizer):
         [_note(4.59, 60), _note(4.60, 62), _note(4.99, 64)],
         _MAX_SHIFT_STEPS,
     )
-    prompt = model._forcing_prompt_ids(
+    prompt = overlap_runtime.forcing_prompt_ids(
+        model._tokenizer,
         [], previous, 0.0, 4.0, DEFAULT_OVERLAP_WINDOW, 2000, 1
     )
     expected = tokenizer.overlap_prompt_token_ids([], [_note(4.59, 60)], 4.0)
@@ -2324,12 +2439,12 @@ def test_verification_keeps_offset_for_note_carried_by_tie(tokenizer):
         tie_note_events=[TieNoteEvent(0, 60)],
         start_time=4.0,
     )
-    assert model._note_events_in_range(tokens, 4.0, 4.6, 5.0) == [
+    assert overlap_runtime.note_events_in_range(model._tokenizer, tokens, 4.0, 4.6, 5.0) == [
         _note(4.70, 60, velocity=0)
     ]
 
 
-def test_transcribe_uses_four_second_seek_layout(tokenizer):
+def test_transcribe_without_a_plan_uses_whole_segment_strides(tokenizer):
     captured = {}
 
     class Fake:
@@ -2350,11 +2465,20 @@ def test_transcribe_uses_four_second_seek_layout(tokenizer):
             return iter(())
 
     list(TranscriptionModel.transcribe(Fake(), "unused.wav"))
-    assert captured == {"seek_times": [0.0, 4.0, 8.0], "conditions": None}
+    # No plan, so nothing replays: chunks tile the audio end to end.
+    assert captured == {"seek_times": [0.0, 5.0, 10.0], "conditions": None}
 
 
-def test_transcribe_accepts_replay_and_minimum_verification_durations(tokenizer):
+def test_a_plan_sets_the_chunk_stride(tokenizer):
     captured = {}
+
+    class Plan:
+        # 0.7s replayed plus 0.5s verified leaves 3.8s of new audio a chunk.
+        stride_seconds = 3.8
+
+        def stream(self, model, request):
+            captured["seek_times"] = request.seek_times
+            return iter(())
 
     class Fake:
         _device = torch.device("cpu")
@@ -2368,24 +2492,32 @@ def test_transcribe_accepts_replay_and_minimum_verification_durations(tokenizer)
         def _build_conditions(self, wav, instrument_group=None):
             return [object()]
 
-        def _generate_token_stream(self, conditions, seek_times, *args, **kwargs):
-            captured["seek_times"] = seek_times
-            captured["overlap_window"] = kwargs["overlap_window"]
-            return iter(())
-
-    list(
-        TranscriptionModel.transcribe(
-            Fake(),
-            "unused.wav",
-            replay_seconds=0.7,
-            min_verify_seconds=0.5,
-        )
-    )
+    list(TranscriptionModel.transcribe(Fake(), "unused.wav", plan=Plan()))
     assert captured["seek_times"] == [0.0, 3.8, 7.6]
-    assert captured["overlap_window"] == OverlapWindow(
-        replay_seconds=0.7,
-        verification_seconds=0.5,
-    )
+
+
+def test_a_plan_refuses_a_wider_batch(tokenizer):
+    class Plan:
+        stride_seconds = 3.8
+
+        def stream(self, model, request):  # pragma: no cover - never reached
+            raise AssertionError("stream must not run")
+
+    class Fake:
+        _device = torch.device("cpu")
+        _tokenizer = tokenizer
+        _resolve_batch_size = TranscriptionModel._resolve_batch_size
+
+    with pytest.raises(ValueError, match="batch_size=1"):
+        list(
+            TranscriptionModel.transcribe(
+                Fake(),
+                "unused.wav",
+                batch_size=2,
+                prelude_forcing=False,
+                plan=Plan(),
+            )
+        )
 
 
 def test_forcing_stream_replays_only_prefix_and_emits_diagnostics(tokenizer):
@@ -2452,7 +2584,8 @@ def test_prompt_budget_keeps_newest_complete_event_then_no_forcing(tokenizer, ca
         [_note(4.0 + index / 100, 40 + index) for index in range(12)],
         _MAX_SHIFT_STEPS,
     )
-    prompt = model._forcing_prompt_ids(
+    prompt = overlap_runtime.forcing_prompt_ids(
+        model._tokenizer,
         [], previous, 0.0, 4.0, DEFAULT_OVERLAP_WINDOW, 6, 1
     )
     assert prompt == tokenizer.overlap_prompt_token_ids(
@@ -2461,7 +2594,8 @@ def test_prompt_budget_keeps_newest_complete_event_then_no_forcing(tokenizer, ca
 
     many_open = [(program, 60) for program in range(20)]
     assert (
-        model._forcing_prompt_ids(
+        overlap_runtime.forcing_prompt_ids(
+            model._tokenizer,
             many_open, [], 0.0, 4.0, DEFAULT_OVERLAP_WINDOW, 10, 1
         )
         == []

@@ -178,34 +178,6 @@ def transcribe(
             ),
         ),
     ] = True,
-    disable_anomaly_detection: Annotated[
-        bool,
-        typer.Option(
-            "--disable-anomaly-detection",
-            help="Disable rolling stall and repetition diagnostics",
-        ),
-    ] = False,
-    disable_overlap_detection: Annotated[
-        bool,
-        typer.Option(
-            "--disable-overlap-detection",
-            help="Disable low-overlap detection on primary chunks",
-        ),
-    ] = False,
-    disable_recovery: Annotated[
-        bool,
-        typer.Option(
-            "--disable-recovery",
-            help="Disable A/B candidate generation; unsafe chunks are discarded",
-        ),
-    ] = False,
-    recovery_seed: Annotated[
-        int,
-        typer.Option(
-            "--recovery-seed",
-            help="Base seed used only for anomaly recovery candidates",
-        ),
-    ] = 0,
     auralize: Annotated[
         Path | None,
         typer.Option(
@@ -315,10 +287,6 @@ def transcribe(
         no_eos_is_ok=not strict_eos,
         beam_size=beam_size,
         prelude_forcing=prelude_forcing,
-        anomaly_detection=not disable_anomaly_detection,
-        overlap_detection=not disable_overlap_detection,
-        recovery=not disable_recovery,
-        recovery_seed=recovery_seed,
     )
 
     if format == OutputFormat.midi:

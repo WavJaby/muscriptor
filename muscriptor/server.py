@@ -23,8 +23,9 @@ import tempfile
 import threading
 import time
 import wave
+from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Callable
+from typing import Annotated
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -202,10 +203,6 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
         instruments: Annotated[list[str], Form(default_factory=list)],
         # "true" fails loudly on tempo detection errors, "false" doesn't even try
         detect_tempo: Annotated[TempoDetection, Form()] = "best-effort",
-        anomaly_detection: Annotated[bool, Form()] = True,
-        overlap_detection: Annotated[bool, Form()] = True,
-        recovery: Annotated[bool, Form()] = True,
-        recovery_seed: Annotated[int, Form()] = 0,
         x_client_id: Annotated[str | None, Header()] = None,
     ) -> StreamingResponse:
         data = await file.read()
@@ -232,12 +229,6 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                 status_code=400,
                 detail=f"unknown instrument name(s): {', '.join(unknown)}",
             )
-        if recovery_seed < 0:
-            raise HTTPException(
-                status_code=400,
-                detail="recovery_seed must be non-negative",
-            )
-
         # Acquire the single-transcription lock, preempting only a resubmit from
         # this same client (see acquire_transcribe_lock). `release_lock` runs
         # from whichever cleanup path fires first: the generator's finally
@@ -261,10 +252,6 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     instruments=instruments or None,
                     batch_size=1,
                     no_eos_is_ok=True,
-                    anomaly_detection=anomaly_detection,
-                    overlap_detection=overlap_detection,
-                    recovery=recovery,
-                    recovery_seed=recovery_seed,
                 ):
                     # A newer request preempted this run — stop generating
                     # (closing the model.transcribe generator) and release the
