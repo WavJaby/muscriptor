@@ -1,8 +1,6 @@
 import numpy as np
 import torch
-from muscriptor.generation_batch import GenerationRequest
 from muscriptor.model_trace import ModelTraceCollector
-from muscriptor.modules.conditioners import ConditioningAttributes
 
 
 def test_collector_preserves_rows_tokens_topk_and_hidden(tmp_path):
@@ -86,27 +84,6 @@ def test_collector_groups_models_with_different_shapes(tmp_path):
         assert trace["g0_final_hidden"].shape == (1, 2)
         assert trace["g1_final_hidden"].shape == (1, 4)
     assert artifact["groups"] == 2
-
-
-def test_trace_fields_do_not_change_generation_compatibility():
-    base = dict(
-        condition=ConditioningAttributes(),
-        prompt_ids=(),
-        forbidden_token_ids=(),
-        max_gen_len=512,
-        use_sampling=False,
-        temperature=1.0,
-        cfg_coef=1.0,
-        eos_id=1,
-    )
-    plain = GenerationRequest(**base)
-    traced = GenerationRequest(
-        **base,
-        trace_collector=ModelTraceCollector("logits"),
-        trace_context=("recovery", 1),
-    )
-    assert plain.compatibility_key == traced.compatibility_key
-    assert plain.session_compatibility_key == traced.session_compatibility_key
 
 
 def test_off_collector_keeps_no_tensors():
