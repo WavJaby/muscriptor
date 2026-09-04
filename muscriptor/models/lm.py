@@ -688,7 +688,7 @@ class LMModel(nn.Module):
             # this call. Pure tensor arithmetic, which is what lets a recovery
             # row decode inside a captured CUDA Graph: the collector that used
             # to compute this is per-step Python and a replay runs none.
-            from muscriptor.recovery_runtime import chosen_token_margins
+            from muscriptor.utils.sampling import chosen_token_margins
 
             margin_out.copy_(chosen_token_margins(logits, next_tokens))
         if trace_out is not None:

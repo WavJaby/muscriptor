@@ -70,6 +70,7 @@ from muscriptor.recovery import (
     select_checkpoint_candidate,
 )
 from muscriptor.tokenizer.notes import Event
+from muscriptor.utils.sampling import chosen_token_margins
 
 RecoverySelection = Literal["checkpoint", "completed_quality"]
 
@@ -377,30 +378,6 @@ class FirstChunkBootstrapEvent:
     shift_decisions: int
     first_shift_margin: float | None
     minimum_shift_margin: float | None
-
-
-def chosen_token_margins(
-    logits: torch.Tensor, chosen: torch.Tensor
-) -> torch.Tensor:
-    """Chosen-token logit margin for a whole batch, in one capture-safe step.
-
-    `margin = chosen_logit - max(every other logit)`, which is what
-    `_ShiftMarginCollector` computes one row at a time in Python. Pure tensor
-    ops, so it can run *inside* a captured CUDA Graph -- the collector's
-    `.item()` calls cannot, and are why every recovery row is excluded from
-    graph decode today (measured: all 4,366 eager steps in a six-song run).
-
-    `logits` is `[rows, vocab]` and `chosen` is `[rows]`; the result is
-    `[rows]`. The `.float()` cast happens **before** the max, exactly as the
-    per-row path does it -- taking the max in fp16 and casting afterwards is a
-    different number, and these two have to agree exactly or the margins that
-    select a recovery candidate would change.
-    """
-    values = logits.float()
-    index = chosen.long().unsqueeze(1)
-    chosen_logit = values.gather(1, index).squeeze(1)
-    competing = values.scatter(1, index, float("-inf"))
-    return chosen_logit - competing.max(dim=1).values
 
 
 class _ShiftMarginCollector:

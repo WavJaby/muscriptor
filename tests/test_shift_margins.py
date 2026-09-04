@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import torch
-from muscriptor.recovery_runtime import _ShiftMarginCollector, chosen_token_margins
+from muscriptor.recovery_runtime import _ShiftMarginCollector
 from muscriptor.tokenizer.notes import Event
+from muscriptor.utils.sampling import chosen_token_margins
 
 
 def _vocab(size: int) -> tuple[Event, ...]:

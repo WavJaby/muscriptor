@@ -10,9 +10,6 @@ from typing import Annotated, Literal
 import typer
 
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
-from muscriptor.generation_anomaly import GenerationAnomalyEvent
-from muscriptor.overlap import OverlapDiagnosticsEvent
-from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.tokenizer.mt3 import (
     MT3_FULL_PLUS_GROUP_NAMES,
     resolve_instrument_names,
@@ -45,20 +42,10 @@ class OutputFormat(str, Enum):
 
 
 def _event_to_dict(
-    ev: NoteStartEvent
-    | NoteEndEvent
-    | OverlapDiagnosticsEvent
-    | GenerationAnomalyEvent
-    | RecoveryDiagnosticsEvent,
+    ev: NoteStartEvent | NoteEndEvent,
 ) -> dict:
     if isinstance(ev, NoteStartEvent):
         return {"type": "start", **dataclasses.asdict(ev)}
-    if isinstance(ev, OverlapDiagnosticsEvent):
-        return {"type": "overlap_diagnostics", **dataclasses.asdict(ev)}
-    if isinstance(ev, GenerationAnomalyEvent):
-        return {"type": "generation_anomaly", **dataclasses.asdict(ev)}
-    if isinstance(ev, RecoveryDiagnosticsEvent):
-        return {"type": "recovery_diagnostics", **dataclasses.asdict(ev)}
     return {
         "type": "end",
         "end_time": ev.end_time,

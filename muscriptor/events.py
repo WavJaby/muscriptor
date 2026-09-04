@@ -8,9 +8,6 @@ exactly one matching :class:`NoteEndEvent` (same `index`) later in the stream.
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from muscriptor.generation_anomaly import GenerationAnomalyEvent
-from muscriptor.overlap import OverlapDiagnosticsEvent
-from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.tokenizer.notes import (
     MINIMUM_NOTE_DURATION_SEC,
     Event,
@@ -234,25 +231,11 @@ class OpenNoteTracker:
 
 
 def decode_model_tokens(
-    stream: Iterator[
-        int
-        | ChunkBoundary
-        | ProgressEvent
-        | OverlapDiagnosticsEvent
-        | GenerationAnomalyEvent
-        | RecoveryDiagnosticsEvent
-    ],
+    stream: Iterator[int | ChunkBoundary | ProgressEvent | object],
     vocab: list[Event],
     instrument_for_program: Callable[[int], str],
     frame_rate: int = 100,
-) -> Iterator[
-    NoteStartEvent
-    | NoteEndEvent
-    | ProgressEvent
-    | OverlapDiagnosticsEvent
-    | GenerationAnomalyEvent
-    | RecoveryDiagnosticsEvent
-]:
+) -> Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent | object]:
     """Stream model token indices straight into NoteStart/NoteEnd events.
 
     ``stream`` interleaves :class:`ChunkBoundary` markers with token indices:
@@ -308,39 +291,12 @@ def decode_model_tokens(
         except StopIteration:
             break
         response = None
-        from muscriptor.generation_batch import (
-            GenerationControlRequest,
-            GenerationRequest,
-        )
-        from muscriptor.recovery_runtime import (
-            FirstChunkBootstrapEvent,
-            RecoveryCandidateGroupRequest,
-            RecoveryCandidateSpec,
-        )
-
-        if isinstance(
-            item,
-            (
-                GenerationRequest,
-                GenerationControlRequest,
-                RecoveryCandidateSpec,
-                RecoveryCandidateGroupRequest,
-            ),
-        ):
-            response = yield item
+        if isinstance(item, (int, ChunkBoundary)):
+            yield from events_for(tracker.feed(item))
             continue
-        if isinstance(
-            item,
-            (
-                ProgressEvent,
-                OverlapDiagnosticsEvent,
-                GenerationAnomalyEvent,
-                RecoveryDiagnosticsEvent,
-                FirstChunkBootstrapEvent,
-            ),
-        ):
-            # Advisory signals pass through without touching note state.
-            yield item
-            continue
-        yield from events_for(tracker.feed(item))
+        # Everything else belongs to whoever supplied the stream. An advisory
+        # event passes through and the consumer resumes with nothing; a request
+        # is answered by whatever the consumer sends back. Naming the types
+        # here would put a caller's protocol in the decoder.
+        response = yield item
     yield from events_for(tracker.finish())

@@ -33,9 +33,6 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
-from muscriptor.generation_anomaly import GenerationAnomalyEvent
-from muscriptor.overlap import OverlapDiagnosticsEvent
-from muscriptor.recovery import RecoveryDiagnosticsEvent
 from muscriptor.soundfonts import SF3_URL
 from muscriptor.tokenizer.mt3 import MT3_FULL_PLUS_GROUP_NAMES
 from muscriptor.transcription_model import TranscriptionModel
@@ -69,20 +66,10 @@ _MAX_TRANSCRIBE_MIDI_DURATION_S = 15 * 60
 
 
 def event_to_dict(
-    ev: NoteStartEvent
-    | NoteEndEvent
-    | OverlapDiagnosticsEvent
-    | GenerationAnomalyEvent
-    | RecoveryDiagnosticsEvent,
+    ev: NoteStartEvent | NoteEndEvent,
 ) -> dict:
     if isinstance(ev, NoteStartEvent):
         return {"type": "start", **dataclasses.asdict(ev)}
-    if isinstance(ev, OverlapDiagnosticsEvent):
-        return {"type": "overlap_diagnostics", **dataclasses.asdict(ev)}
-    if isinstance(ev, GenerationAnomalyEvent):
-        return {"type": "generation_anomaly", **dataclasses.asdict(ev)}
-    if isinstance(ev, RecoveryDiagnosticsEvent):
-        return {"type": "recovery_diagnostics", **dataclasses.asdict(ev)}
     return {
         "type": "end",
         "end_time": ev.end_time,
@@ -269,16 +256,6 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                             }
                         )
                         yield f"data: {payload}\n\n"
-                        continue
-                    if isinstance(
-                        ev,
-                        (
-                            OverlapDiagnosticsEvent,
-                            GenerationAnomalyEvent,
-                            RecoveryDiagnosticsEvent,
-                        ),
-                    ):
-                        yield f"data: {json.dumps(event_to_dict(ev))}\n\n"
                         continue
                     events.append(ev)
                     payload = json.dumps(event_to_dict(ev))
