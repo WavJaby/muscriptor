@@ -903,6 +903,15 @@ class SharedBlockTables:
         return self._mapped[row]
 
     @property
+    def pooled(self) -> bool:
+        """Whether this state's pages come from a shared supply.
+
+        Off a pool an arena allocates a page the moment a row needs one, so `spare_pages` there counts only pages grown and freed earlier -- zero for a freshly built state -- and says nothing about what a row could still get.
+        A caller pricing headroom before a restore has to ask this first.
+        """
+        return any(arena.pool is not None for arena in self._arenas)
+
+    @property
     def spare_pages(self) -> int:
         """Blocks **per row** this state could still fund, across every layer.
 
