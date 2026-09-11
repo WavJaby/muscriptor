@@ -2,13 +2,8 @@ from __future__ import annotations
 
 import pytest
 import torch
-from muscriptor.modules.device_virtual_memory import (
-    granularity as virtual_granularity,
-    supported as virtual_memory_supported,
-)
 from muscriptor.modules.paged_kv import (
     BLOCK_TOKENS,
-    _VIRTUAL_RESERVATIONS_ENABLED,
     UNMAPPED,
     KVArena,
     KVBlockPool,
@@ -19,13 +14,12 @@ from muscriptor.modules.paged_kv import (
     declare_pool,
     declared_pool_free_bytes,
     declared_pool_row_shortfall,
+    gather_rows,
     padded_length_for,
     physical_positions,
-    page_bytes_for,
     pool_for,
     pool_key,
     pool_shortfalls,
-    gather_rows,
     reset_pools,
     scatter_tokens,
 )
@@ -488,241 +482,6 @@ def test_a_pool_gives_its_storage_back_when_nobody_is_looking_at_it() -> None:
         pool.release_borrower()
         assert not pool.storage_allocated
         assert pool.free_blocks == pool.total_blocks
-    finally:
-        reset_pools()
-
-
-def test_a_cpu_pool_keeps_the_plain_allocation_path() -> None:
-    """`None` is a legitimate answer, and this asserts the path it selects.
-
-    It used to be the path the whole suite ran on, because MuScriptor had a
-    separate CPU-only environment. That environment is gone (2026-08-27), so
-    this is now the **only** thing exercising the plain allocation branch --
-    which makes it more load-bearing, not less. A CUDA host reaches it through
-    `device="cpu"` here and nowhere else.
-    """
-    reset_pools()
-    try:
-        pool = declare_pool(
-            num_blocks=8, num_heads=HEADS, head_dim=HEAD_DIM,
-            device="cpu", dtype=torch.float32,
-        )
-        assert pool.storage_is_virtual is False
-        storage = pool.reserve_storage()
-        assert storage.shape == (2, 8, BLOCK_TOKENS, HEADS, HEAD_DIM)
-        pool.release_borrower()
-    finally:
-        reset_pools()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_a_cuda_pool_is_indistinguishable_from_the_plain_one() -> None:
-    """Same shape, dtype, device and contents -- only the backing differs.
-
-    A2e-2 moves exactly one thing: where the bytes come from. If anything above
-    this file could tell the difference, the step would not be one variable.
-    """
-    reset_pools()
-    try:
-        pool = declare_pool(
-            num_blocks=8, num_heads=HEADS, head_dim=HEAD_DIM,
-            device="cuda", dtype=torch.float16,
-        )
-        storage = pool.reserve_storage()
-        assert storage.shape == (2, 8, BLOCK_TOKENS, HEADS, HEAD_DIM)
-        assert storage.dtype is torch.float16
-        assert storage.device.type == "cuda"
-        assert storage.is_contiguous()
-
-        storage.fill_(1.5)
-        storage[1, 3] = -2.0
-        torch.cuda.synchronize()
-        assert bool((storage[0] == 1.5).all().item())
-        assert bool((storage[1, 3] == -2.0).all().item())
-
-        # Only the pool declares which path it took; nothing above it can.
-        assert pool.storage_is_virtual is (
-            _VIRTUAL_RESERVATIONS_ENABLED
-            and virtual_memory_supported(torch.cuda.current_device())
-        )
-        pool.release_borrower()
-    finally:
-        reset_pools()
-
-
-def _align_up(value: int, unit: int) -> int:
-    return -(-value // unit) * unit
-
-
-def _align_down(value: int, unit: int) -> int:
-    return value // unit * unit
-
-
-def _virtual_pool(granules_per_half: int) -> tuple[KVBlockPool, int, int]:
-    """A CUDA pool whose halves are exactly `granules_per_half` granules each.
-
-    Sized from the driver's granularity and the page geometry rather than from
-    a chosen block count: a pool smaller than a granule can release nothing,
-    and a test that quietly sat below that threshold would assert zero and
-    pass.
-    """
-    unit = virtual_granularity(0)
-    per_half = page_bytes_for(HEADS, HEAD_DIM, torch.float16) // 2
-    blocks = granules_per_half * unit // per_half
-    pool = declare_pool(
-        num_blocks=blocks, num_heads=HEADS, head_dim=HEAD_DIM,
-        device="cuda", dtype=torch.float16,
-    )
-    return pool, unit, per_half
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_the_pool_returns_its_idle_tail_and_can_take_it_back() -> None:
-    """A2e, end to end: give the device the unused tail, then grow back into it.
-
-    Release without regrowth would make the first release a permanent shrink,
-    so the two directions are one mechanism and are asserted together.
-
-    The expected byte counts are derived from the driver's granularity and the
-    page geometry, not from the pool: the two rounding directions are the thing
-    under test, and reading them back off the code being tested would assert
-    nothing.
-    """
-    reset_pools()
-    try:
-        pool, unit, per_half = _virtual_pool(4)
-        if not pool.storage_is_virtual:
-            pytest.skip("this device has no virtual memory management")
-        storage = pool.reserve_storage()
-        blocks = pool.total_blocks
-        half = blocks * per_half
-        reserved = _align_up(2 * half, unit)
-        assert pool.mapped_bytes == reserved
-
-        # One page lent, at the bottom, holding data that must survive.
-        assert pool.acquire(1) == [0]
-        storage[:, 0].fill_(3.0)
-        torch.cuda.synchronize()
-
-        # Two ranges: the top of the K half is interior and its end rounds
-        # *down*; the top of the V half reaches the end of the reservation.
-        expected = (_align_down(half, unit) - _align_up(per_half, unit)) + (
-            reserved - _align_up(half + per_half, unit)
-        )
-        assert expected > 0, "the pool is too small for this test to mean anything"
-
-        free_before, _ = torch.cuda.mem_get_info(0)
-        returned = pool.release_tail()
-        torch.cuda.synchronize()
-        free_after, _ = torch.cuda.mem_get_info(0)
-
-        assert returned == expected
-        assert pool.mapped_bytes == reserved - expected
-        # The bytes reached the device, not merely the process. Compared
-        # against what was released because this card is shared.
-        assert free_after - free_before >= expected * 0.9
-
-        # The lent page is untouched, at the same address.
-        assert storage.data_ptr() == pool.storage.data_ptr()
-        assert bool((storage[:, 0] == 3.0).all().item())
-
-        # A lease that stays low must not drag the whole supply back. This is
-        # the assertion that fails if the ceiling is reset on every allocation
-        # rather than only when a supply is created -- one indent level away in
-        # `_ensure_storage`, and invisible from the full re-acquire below.
-        assert pool.acquire(1) == [1]
-        assert pool.mapped_bytes < reserved
-
-        # Growing back: the free list never changed, so every remaining block
-        # is still lendable and taking them maps their memory again.
-        rest = pool.acquire(blocks - 2)
-        assert rest is not None
-        assert pool.mapped_bytes == reserved
-        storage[:, blocks - 1].fill_(7.0)
-        torch.cuda.synchronize()
-        assert bool((storage[:, blocks - 1] == 7.0).all().item())
-        assert bool((storage[:, 0] == 3.0).all().item())
-    finally:
-        reset_pools()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_a_pool_with_its_top_page_lent_releases_nothing() -> None:
-    """However much is free lower down. A lent page can never be relocated."""
-    reset_pools()
-    try:
-        pool, _unit, _per_half = _virtual_pool(4)
-        if not pool.storage_is_virtual:
-            pytest.skip("this device has no virtual memory management")
-        pool.reserve_storage()
-        pages = pool.acquire(pool.total_blocks)
-        assert pages is not None
-        mapped = pool.mapped_bytes
-
-        pool.release_pages(pages[:-1])
-        assert pool.free_blocks == pool.total_blocks - 1
-
-        assert pool.release_tail() == 0
-        assert pool.mapped_bytes == mapped
-    finally:
-        reset_pools()
-
-
-def test_a_plain_pool_releases_nothing_and_says_so() -> None:
-    """Zero here means "no mechanism", not "nothing to give back".
-
-    `storage_is_virtual` is what separates the two. Conflating them would make
-    A2e a silent no-op wherever the device cannot do it.
-    """
-    reset_pools()
-    try:
-        pool = declare_pool(
-            num_blocks=8, num_heads=HEADS, head_dim=HEAD_DIM,
-            device="cpu", dtype=torch.float32,
-        )
-        pool.reserve_storage()
-        assert pool.storage_is_virtual is False
-        assert pool.release_tail() == 0
-        assert pool.mapped_bytes == 8 * pool.page_bytes
-    finally:
-        reset_pools()
-
-
-def test_the_releasable_tail_is_bounded_by_the_highest_lent_page() -> None:
-    """A2e's ceiling, and the one way it can read zero on a nearly empty pool.
-
-    Lowest-first `acquire` is what makes the tail drain; a single page pinned
-    high is what makes the drain worthless. Both are asserted here because the
-    difference is invisible in `free_blocks`, which counts the same seven
-    blocks in the two cases below.
-    """
-    reset_pools()
-    try:
-        pool = declare_pool(
-            num_blocks=8, num_heads=HEADS, head_dim=HEAD_DIM,
-            device="cpu", dtype=torch.float32,
-        )
-        assert pool.tail_free_blocks == 8
-
-        low = pool.acquire(1)
-        assert low == [0]
-        # Lowest-first: one lent page costs the tail exactly one block.
-        assert pool.tail_free_blocks == 7
-        assert pool.free_blocks == 7
-
-        # Pin the top block by hand -- the case lowest-first is designed to
-        # avoid, and the case that makes a partial release deliver nothing.
-        rest = pool.acquire(7)
-        assert rest is not None
-        pool.release_pages([block for block in rest if block != 7])
-        # Blocks 0 and 7 lent, six free in between -- and nothing releasable.
-        assert pool.free_blocks == 6
-        assert pool.tail_free_blocks == 0
-
-        pool.release_pages([7])
-        assert pool.tail_free_blocks == 7
-        pool.release_pages(low or [])
-        assert pool.tail_free_blocks == 8
     finally:
         reset_pools()
 

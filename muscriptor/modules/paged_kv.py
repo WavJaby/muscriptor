@@ -21,11 +21,6 @@ from dataclasses import dataclass
 
 import torch
 
-from muscriptor.modules.device_virtual_memory import (
-    DeviceVirtualMemory,
-    supported as virtual_memory_supported,
-)
-
 
 class KVPagesExhausted(RuntimeError):
     """A row needed a page and the supply it draws from had none.
@@ -817,10 +812,9 @@ class KVArena:
     def held_blocks(self) -> frozenset[int] | None:
         """Exactly the pool blocks this arena may address, or None if private.
 
-        Read-only and public because releasing *part* of a pool (A2e) and
-        narrowing a live session (P4) both have to ask an arena which pages it
-        is sitting on. Nothing may write it: a lent page can never be
-        relocated, because CUDA Graphs pin addresses.
+        Read-only and public because narrowing a live session (P4) has to ask
+        an arena which pages it is sitting on. Nothing may write it: a lent
+        page can never be relocated, because CUDA Graphs pin addresses.
         """
         return None if self._held is None else frozenset(self._held)
 
@@ -1212,102 +1206,6 @@ def scatter_tokens(
     )
 
 
-# Disabled 2026-08-24 on a measurement. A virtual reservation is a fixed mapping the driver may neither move nor overcommit, and it starves any other process sharing the card:
-# with reservations on, the BS-RoFormer subprocess beside this one took 30x longer and the run failed. Decode stalls are downstream of that, not the cause -- no run ever unmapped a byte.
-# Flip it back on when: a cold-cache two-song run keeps its separation span in the normal band with reservations enabled.
-# Until then the mechanism stays built, tested (`device_virtual_memory.py`) and unused -- it buys nothing today, because A2e-4 fires before any pool exists so nothing has ever been released in production (A2e-2).
-_VIRTUAL_RESERVATIONS_ENABLED = False
-
-
-def _virtual_memory_ordinal(device: torch.device | str) -> int | None:
-    """The CUDA ordinal to reserve virtual memory on, or None for the plain path.
-
-    None is a legitimate answer, not a degraded one: CPU has no such API, and
-    neither does a driver that predates it. Every caller therefore keeps the
-    ordinary `torch.empty` path, and which one a pool took is observable
-    (`storage_is_virtual`) rather than inferred.
-    """
-    if not _VIRTUAL_RESERVATIONS_ENABLED:
-        return None
-    resolved = torch.device(device)
-    if resolved.type != "cuda" or not torch.cuda.is_available():
-        return None
-    ordinal = resolved.index
-    if ordinal is None:
-        ordinal = torch.cuda.current_device()
-    return int(ordinal) if virtual_memory_supported(int(ordinal)) else None
-
-
-class _VirtualStorage:
-    """A `DeviceVirtualMemory` reservation wearing a CUDA array interface.
-
-    The tensor built from this **keeps this object alive** -- measured, not
-    assumed, and pinned by `test_a_tensor_keeps_its_virtual_reservation_alive`
-    because the failure mode if a torch release ever changes it is a
-    use-after-free on device memory rather than an exception.
-
-    That retention is what makes the whole substitution invisible upstream: a
-    virtual reservation then has exactly `torch.empty` lifetime. The pool drops
-    its own reference in `_release_storage` while an arena's view still points
-    at the range, the range stays mapped, and the granules go back to the
-    device when the last view is dropped -- which is the behaviour the plain
-    path already had and the reason `_release_storage`'s contract is unchanged.
-
-    Exposed as BYTES: `__cuda_array_interface__` has no typestr for every dtype a KV cache may use (`bfloat16` among them), and reinterpreting a contiguous byte range costs nothing
-    -- the reservation is granule-aligned, so it is aligned for any element type.
-    """
-
-    # `__weakref__` so the retention test can observe this object's lifetime without holding it -- the only way to assert the retention rather than assume it.
-    __slots__ = ("memory", "ordinal", "__cuda_array_interface__", "__weakref__")
-
-    def __init__(self, byte_count: int, *, ordinal: int) -> None:
-        self.ordinal = int(ordinal)
-        self.memory = DeviceVirtualMemory(byte_count, ordinal=ordinal)
-        self.__cuda_array_interface__ = {
-            "data": (self.memory.pointer, False),
-            "shape": (byte_count,),
-            "typestr": "|u1",
-            "strides": None,
-            "version": 3,
-        }
-
-    def __del__(self) -> None:  # pragma: no cover - interpreter teardown
-        try:
-            self.memory.close()
-        except Exception:  # noqa: BLE001 - teardown must not raise
-            pass
-
-
-def _tensor_over_reservation(
-    reservation: _VirtualStorage,
-    shape: Sequence[int],
-    *,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """A tensor of `shape` over `reservation`, whose bytes can later be returned.
-
-    Uninitialised, like `torch.empty`: a KV supply is written before it is
-    read, and zeroing hundreds of megabytes at declaration would cost the
-    latency this whole mechanism exists to avoid paying.
-
-    The reservation is passed in rather than created here because the pool has
-    to keep it: releasing part of the supply is a call on the reservation, and
-    a tensor does not expose the object behind its data pointer.
-    """
-    elements = 1
-    for extent in shape:
-        elements *= int(extent)
-    byte_count = elements * torch.empty((), dtype=dtype).element_size()
-    if byte_count > reservation.memory.reserved_bytes:
-        raise ValueError("reservation is smaller than the tensor it must hold")
-    flat = torch.as_tensor(
-        reservation, device=torch.device("cuda", reservation.ordinal)
-    )
-    # `view(dtype)` then `view(shape)`, both views, so the retention chain from
-    # the returned tensor back to the reservation is unbroken.
-    return flat[:byte_count].view(dtype).view(tuple(int(e) for e in shape))
-
-
 class KVBlockPool:
     """Device memory for KV, owned once and lent out in pages.
 
@@ -1371,22 +1269,6 @@ class KVBlockPool:
         # addressing a tensor the pool has replaced -- silently, because both
         # are valid block indices.
         self._borrowers: int = 0
-        # The device ordinal to reserve virtual memory on, or None to allocate
-        # the ordinary way. Decided **once**, here, because it is a property of
-        # the device and asking again per allocation would let one pool answer
-        # two ways across its own lifetime. `None` covers CPU and any driver
-        # without the API. Not hypothetical: `test_a_cpu_pool_keeps_the_plain_
-        # allocation_path` is what holds it down now that the suite no longer
-        # runs in a CPU-only environment that took this branch by default.
-        self._virtual_ordinal = _virtual_memory_ordinal(self.device)
-        # The live reservation, when the storage came from one. Held because a
-        # partial release is a call on it and a tensor does not expose the
-        # object behind its data pointer. Cleared with the storage, so the
-        # bytes return on exactly the schedule they did before.
-        self._reservation: _VirtualStorage | None = None
-        # Blocks `[0, _mapped_ceiling)` are guaranteed backed. Equal to
-        # `_total` on a fresh supply and lowered only by `release_tail`.
-        self._mapped_ceiling: int = 0
         self._lock = threading.Lock()
 
     @property
@@ -1439,104 +1321,10 @@ class KVBlockPool:
         if self.storage is None:
             shape = self._storage_shape()
             with torch.inference_mode(False):
-                if self._virtual_ordinal is None:
-                    self.storage = torch.empty(
-                        shape, device=self.device, dtype=self.dtype
-                    )
-                else:
-                    reservation = _VirtualStorage(
-                        self._reservation_bytes(), ordinal=self._virtual_ordinal
-                    )
-                    self.storage = _tensor_over_reservation(
-                        reservation, shape, dtype=self.dtype
-                    )
-                    self._reservation = reservation
-            # A fresh supply is backed end to end, whichever path made it.
-            self._mapped_ceiling = self._total
+                self.storage = torch.empty(
+                    shape, device=self.device, dtype=self.dtype
+                )
         return self.storage
-
-    # -- partial release (A2e) --------------------------------------------
-    #
-    # The geometry, because every offset below depends on it. Storage is `[2, blocks, ...]`: ALL the K pages, then ALL the V pages.
-    # So one block's memory sits in two places half a reservation apart, and returning the top of the block index space is TWO ranges:
-    # an interior one at the top of K with live memory on both sides, and a trailing one at the top of V.
-    # A granule is far larger than a page, so tens of pages share one and a granule only goes back when every page in it is free.
-    # Release boundaries therefore round INWARD and mapping boundaries round OUTWARD; the loss is at most a granule per end, negligible against what a release returns.
-
-    def _half_block_bytes(self) -> int:
-        """Bytes one block occupies in one half. `page_bytes` counts both."""
-        return self.page_bytes // 2
-
-    def _reservation_bytes(self) -> int:
-        return self._total * self.page_bytes
-
-    def _tail_free_locked(self) -> int:
-        if not self._free:
-            return 0
-        start, length = self._free[-1]
-        return length if start + length == self._total else 0
-
-    def _ensure_backed_locked(self, blocks: int) -> None:
-        """Guarantee blocks `[0, blocks)` have physical memory behind them.
-
-        Called from `acquire`, so it costs a driver call only when a lease
-        reaches above what a previous release gave away -- which with
-        lowest-first lending is rare and never happens at all until something
-        has released.
-        """
-        reservation = self._reservation
-        if reservation is None or blocks <= self._mapped_ceiling:
-            return
-        memory = reservation.memory
-        per = self._half_block_bytes()
-        half = self._total * per
-        low = self._mapped_ceiling * per
-        high = blocks * per
-        for base in (0, half):
-            memory.map_range(
-                memory.aligned_end(base + low),
-                memory.aligned_start(base + high) - memory.aligned_end(base + low),
-            )
-        self._mapped_ceiling = blocks
-
-    def release_tail(self) -> int:
-        """Return every granule above the highest lent page. Bytes returned.
-
-        Zero when the top block is lent, however much is free lower down: a
-        lent page can never be relocated, because CUDA Graphs pin addresses.
-        Zero also on the plain allocation path, where there is nothing to
-        unmap -- `storage_is_virtual` is how a caller tells those apart, and
-        conflating them would make this a silent no-op.
-        """
-        with self._lock:
-            reservation = self._reservation
-            if reservation is None:
-                return 0
-            first = self._total - self._tail_free_locked()
-            memory = reservation.memory
-            per = self._half_block_bytes()
-            half = self._total * per
-            returned = 0
-            for base, limit in ((0, half), (half, memory.reserved_bytes)):
-                start = memory.aligned_start(base + first * per)
-                end = memory.aligned_end(limit)
-                if end > start:
-                    returned += memory.release_range(start, end - start)
-            self._mapped_ceiling = min(self._mapped_ceiling, first)
-            return returned
-
-    @property
-    def mapped_bytes(self) -> int:
-        """Physical memory currently behind the supply, or 0 with none allocated.
-
-        The reading that says whether a release actually happened. Everything
-        else about the pool -- shape, addresses, free list -- is identical
-        either side of one.
-        """
-        reservation = self._reservation
-        if reservation is not None:
-            return reservation.memory.mapped_bytes
-        return self._reservation_bytes() if self.storage is not None else 0
 
     def reserve_storage(self) -> torch.Tensor:
         """Allocate the supply if needed and register one live arena on it."""
@@ -1560,14 +1348,8 @@ class KVBlockPool:
         happens a moment later, when the session clears its state -- release
         runs first by design, because the pool must not be able to hand the
         same range out again while a live arena still points at it.
-
-        The reservation goes with it on the virtual path, for the same reason
-        and on the same schedule: the arena's view holds it alive until the
-        session clears its state, and the granules return then.
         """
         self.storage = None
-        self._reservation = None
-        self._mapped_ceiling = 0
 
     @property
     def lent_blocks(self) -> int:
@@ -1587,32 +1369,8 @@ class KVBlockPool:
         return 0 if storage is None else storage.numel() * storage.element_size()
 
     @property
-    def tail_free_blocks(self) -> int:
-        """Free blocks above the highest lent page -- the partial-release ceiling.
-
-        A partial release hands memory back by dropping the TOP of the supply and can only reach above the highest page anyone addresses -- a lent page can never be relocated, because CUDA Graphs pin its address.
-        So this bounds what ANY partial-release mechanism can deliver, before one is chosen.
-
-        `acquire` lends lowest-first precisely so this drains (A3-3a). Whether it actually drains is a property of the workload, not the free list, which is why it is reported rather than assumed.
-        Zero when the top block is lent, however much is free lower down -- that is the point.
-        """
-        with self._lock:
-            return self._tail_free_locked()
-
-    @property
     def storage_allocated(self) -> bool:
         return self.storage is not None
-
-    @property
-    def storage_is_virtual(self) -> bool:
-        """Whether this pool's bytes can be partly returned while rows run.
-
-        A property of the device, resolved once at construction. Reported
-        because the two paths are indistinguishable from every reading above
-        this file -- same tensor, same shape, same addresses -- and a pool that
-        quietly took the plain path would make A2e's release a silent no-op.
-        """
-        return self._virtual_ordinal is not None
 
     def resize(self, num_blocks: int) -> bool:
         """Re-size the supply. Only legal while nothing is lent.
@@ -1656,10 +1414,8 @@ class KVBlockPool:
     def acquire(self, count: int) -> list[int] | None:
         """Lend `count` blocks from wherever they are free, lowest first.
 
-        Lowest first is not cosmetic. A2e drains the *top* of the pool to hand
-        memory back to the device, and that drain is only bounded if new pages
-        keep settling at the bottom -- otherwise one long-lived row parked high
-        pins the whole tail.
+        Lowest first because it is deterministic and keeps the lent set compact; it was chosen so a partial release could drain the top of the supply (A2e, retired 2026-09-11 --
+        a phase releases the whole supply instead), and stays because nothing argues for another order.
 
         None means the supply is exhausted. It cannot mean fragmented any more,
         which is why the free list is no longer asked for its longest run.
@@ -1683,9 +1439,6 @@ class KVBlockPool:
                     self._free.remove(run)
             self._lent.update(taken)
             self._ensure_storage()
-            # only after `_ensure_storage`, and only when this lease reaches above what a previous release gave away.
-            # Until something has released, the ceiling is the whole supply and this costs nothing.
-            self._ensure_backed_locked(max(taken) + 1)
             return taken
 
     def acquire_contiguous(self, count: int) -> list[int] | None:
@@ -1698,8 +1451,7 @@ class KVBlockPool:
         Here because one caller can't read through a table: prefill writes every row at one shared offset through `KVArena.slab`, a row-major view that exists only while a row's blocks are consecutive.
         The alternative is `gather`, which materialises a copy the size of the prompt.
 
-        Lowest run first, same reason `acquire` lends lowest first: A2e drains the top, and that drain is bounded only while new pages settle at the bottom.
-        Best-fit was considered and rejected -- it packs runs more tightly but parks a long-lived lease wherever it fits, including high, which pins the tail against a release mechanism that can only take memory from above the highest lent page.
+        Lowest run first, same order as `acquire`. Best-fit was considered and rejected when the tail still had to drain for a partial release; that mechanism is retired and lowest-first stays as the one order both lenders share.
         """
         if count < 1:
             raise ValueError("a lease must be at least one block")
@@ -1716,7 +1468,6 @@ class KVBlockPool:
             taken = list(range(start, start + count))
             self._lent.update(taken)
             self._ensure_storage()
-            self._ensure_backed_locked(start + count)
             return taken
 
     @property
@@ -1897,7 +1648,7 @@ class PoolShortfall:
     -- so a size that hasn't been derived yet can't be carried safely at all.
 
     Falling back to a private allocation is not the "silently outside the accounting" case the refusal existed to prevent: the banker reads `mem_get_info`, which already counts a private arena.
-    What is lost is that this session's KV isn't poolable -- it behaves as before any pool existed and can't benefit from A3/A2e/P4.
+    What is lost is that this session's KV isn't poolable -- it behaves as before any pool existed and can't benefit from A3/P4.
 
     These counts are the measurement that derives the right size: how often the supply fell short, and by how many blocks.
 
@@ -1925,27 +1676,6 @@ def pool_shortfalls() -> dict[tuple[str, str, int, int], PoolShortfall]:
     return dict(_SHORTFALLS)
 
 
-def pool_tail_occupancy() -> dict[tuple[str, str, int, int], tuple[int, int, int]]:
-    """Per-geometry `(total blocks, releasable tail blocks, page bytes)`.
-
-    An instantaneous reading, not a running total: the caller samples it. It
-    answers the one question A2e rests on -- does the top of the supply drain
-    while rows are live -- and the answer bounds every partial-release
-    mechanism, so it is worth having before choosing one.
-
-    `page_bytes` is in the tuple because two lanes on one device are two pools
-    with **different** page sizes (`num_heads` 12 against 16), so a caller
-    summing blocks across them cannot convert the total afterwards. The
-    threshold A2e is judged against is in bytes.
-    """
-    with _POOLS_LOCK:
-        pools = dict(_POOLS)
-    return {
-        key: (pool.total_blocks, pool.tail_free_blocks, pool.page_bytes)
-        for key, pool in pools.items()
-    }
-
-
 def pool_holders() -> dict[tuple[str, str, int, int], tuple[int, int, int]]:
     """Per-geometry `(storage bytes, lent blocks, borrowers)` -- who is keeping each supply resident.
 
@@ -1959,28 +1689,6 @@ def pool_holders() -> dict[tuple[str, str, int, int], tuple[int, int, int]]:
         key: (pool.storage_bytes, pool.lent_blocks, pool.borrowers)
         for key, pool in pools.items()
     }
-
-
-def release_pool_tails(device: torch.device | str | None = None) -> int:
-    """Give every declared supply's idle tail back to the device. Bytes returned.
-
-    The whole point of A2e, called from the one moment it matters: another
-    process on this card is about to want memory. Nothing is refused and
-    nothing is lost -- a pool grows back into the space on its next lease.
-
-    `device=None` releases every pool. That is deliberate on a multi-GPU host
-    too: the caller here is a separation subprocess whose device this module
-    does not know, and a pool on another card giving up its *idle* tail costs
-    only the remap it pays when its own workload grows again.
-    """
-    wanted = None if device is None else canonical_device(device)
-    with _POOLS_LOCK:
-        pools = [
-            pool
-            for key, pool in _POOLS.items()
-            if wanted is None or key[0] == wanted
-        ]
-    return sum(pool.release_tail() for pool in pools)
 
 
 def reset_pools() -> None:
@@ -2023,12 +1731,12 @@ def declared_lane_count(device: torch.device | str) -> int:
     return sum(1 for floor_device, _lane in _LANE_FLOORS if floor_device == wanted)
 
 
-def mapped_pool_bytes(
+def allocated_pool_bytes(
     device: torch.device | str,
     *,
     exclude: str | None = None,
 ) -> int:
-    """Physical bytes the other lanes' KV supplies hold on this device.
+    """Bytes the other lanes' KV supplies hold on this device.
 
     Added BACK to a device reading before it is divided -- the opposite of the subtraction it replaces.
     `unbacked_lane_floor_bytes` held the other lanes' floors out of the first declarer's reach, which protected one row each and nothing more,
@@ -2037,7 +1745,7 @@ def mapped_pool_bytes(
     A share of the WHOLE device is order-independent in a way a subtraction from the REMAINING device is not -- whichever lane divides second reads a smaller card precisely because the first took its share,
     and adding that back is what makes both arrive at the same pot. See `resonforge.scheduler.device.ledger`.
 
-    MAPPED rather than declared: a declaration allocates nothing, so an unbacked pool is already inside the free reading and adding it again counts the same bytes twice.
+    ALLOCATED rather than declared: a declaration allocates nothing, so an unallocated pool is already inside the free reading and adding it again counts the same bytes twice.
 
     Two lanes of identical geometry share one pool, so this sums over pool KEYS, not lanes -- per lane would return one supply twice.
     """
@@ -2051,7 +1759,7 @@ def mapped_pool_bytes(
         for (lane_device, _lane), key in lanes.items()
         if lane_device == wanted and key != excluded
     }
-    return sum(pools[key].mapped_bytes for key in keys if key in pools)
+    return sum(pools[key].storage_bytes for key in keys if key in pools)
 
 
 def declared_pool_row_capacity(device: torch.device | str, lane: str) -> int:
