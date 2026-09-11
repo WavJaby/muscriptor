@@ -87,6 +87,11 @@ def check_block_table_fault(device: torch.device) -> None:
         )
 
 
+def output_cache_bytes() -> int:
+    """What `_outputs` holds: one output tensor per (device, rows, heads) ever attended at, module-global, never freed. KB-scale, and named so it is not an unattributed remainder."""
+    return sum(t.numel() * t.element_size() for t in _outputs.values())
+
+
 def _load_cached_extension():
     from torch.utils.cpp_extension import _get_build_directory
 

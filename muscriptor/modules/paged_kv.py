@@ -1575,6 +1575,18 @@ class KVBlockPool:
             return len(self._lent)
 
     @property
+    def borrowers(self) -> int:
+        """Live arenas registered on the supply. Storage frees on the last one with nothing lent, so a supply with pages returned and borrowers left is resident for THEM."""
+        with self._lock:
+            return self._borrowers
+
+    @property
+    def storage_bytes(self) -> int:
+        """What the supply tensor holds right now: 0 before the first borrower and after the last."""
+        storage = self.storage
+        return 0 if storage is None else storage.numel() * storage.element_size()
+
+    @property
     def tail_free_blocks(self) -> int:
         """Free blocks above the highest lent page -- the partial-release ceiling.
 
@@ -1930,6 +1942,21 @@ def pool_tail_occupancy() -> dict[tuple[str, str, int, int], tuple[int, int, int
         pools = dict(_POOLS)
     return {
         key: (pool.total_blocks, pool.tail_free_blocks, pool.page_bytes)
+        for key, pool in pools.items()
+    }
+
+
+def pool_holders() -> dict[tuple[str, str, int, int], tuple[int, int, int]]:
+    """Per-geometry `(storage bytes, lent blocks, borrowers)` -- who is keeping each supply resident.
+
+    Storage frees on the last borrower with nothing lent, so `lent == 0 and borrowers > 0` is a supply held for arenas that have returned every page: a cached prefill capture between uses is
+    the legitimate case, and 4.5 GiB of it pinned through an exclusive phase was the one nobody could see (2026-09-10). Sampled per turn by the scheduler; the count of such samples is the
+    instrument, not this reading.
+    """
+    with _POOLS_LOCK:
+        pools = dict(_POOLS)
+    return {
+        key: (pool.storage_bytes, pool.lent_blocks, pool.borrowers)
         for key, pool in pools.items()
     }
 
