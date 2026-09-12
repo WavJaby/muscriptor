@@ -1723,10 +1723,12 @@ def reset_pools() -> None:
     _SHORTFALLS.clear()
     _LANE_FLOORS.clear()
     _LANE_OPENINGS.clear()
+    _LANE_PREFILLS.clear()
 
 
 _LANE_FLOORS: dict[tuple[str, str], int] = {}
 _LANE_OPENINGS: dict[tuple[str, str], int] = {}
+_LANE_PREFILLS: dict[tuple[str, str], int] = {}
 
 
 def register_lane_floor(
@@ -1735,6 +1737,7 @@ def register_lane_floor(
     *,
     floor_bytes: int,
     opening_bytes: int | None = None,
+    prefill_bytes: int | None = None,
 ) -> None:
     """Record what a lane will need before it has a supply. Allocates nothing.
 
@@ -1752,6 +1755,28 @@ def register_lane_floor(
     key = (canonical_device(device), lane)
     _LANE_FLOORS[key] = max(0, int(floor_bytes))
     _LANE_OPENINGS[key] = max(_LANE_FLOORS[key], int(floor_bytes if opening_bytes is None else opening_bytes))
+    # The smallest a row of this lane can ever be: its prefill. A supply over this is the most rows it could hold at once, which is what an arena's slot count is bounded by
+    # when the rows that fill it are admitted one at a time as the supply allows rather than sized up front.
+    _LANE_PREFILLS[key] = max(1, int(floor_bytes if prefill_bytes is None else prefill_bytes))
+
+
+def lane_prefill_bytes(device: torch.device | str, lane: str) -> int:
+    """Bytes the smallest row of this lane holds -- its prefill -- or 0 if the lane never registered."""
+    return _LANE_PREFILLS.get((canonical_device(device), lane), 0)
+
+
+def pool_key_for_lane(device: torch.device | str, lane: str) -> tuple[str, str, int, int] | None:
+    """The geometry key of this lane's supply, or None before it is declared -- how a per-pool record (`pool_shortfalls`, `pool_supplies`) is looked up by lane."""
+    with _POOLS_LOCK:
+        return _LANES.get((canonical_device(device), lane))
+
+
+def lane_pool_total_blocks(device: torch.device | str, lane: str) -> int:
+    """Blocks this lane's declared supply holds in total, or 0 before it is declared."""
+    with _POOLS_LOCK:
+        key = _LANES.get((canonical_device(device), lane))
+        pool = None if key is None else _POOLS.get(key)
+    return 0 if pool is None else int(pool.total_blocks)
 
 
 def registered_lane_openings(device: torch.device | str) -> dict[str, int]:
