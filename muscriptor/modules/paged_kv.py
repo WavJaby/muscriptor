@@ -1691,6 +1691,30 @@ def pool_holders() -> dict[tuple[str, str, int, int], tuple[int, int, int]]:
     }
 
 
+def pool_supplies() -> dict[tuple[str, str, int, int], dict[str, object]]:
+    """Per geometry, the supply in the unit admission works in: blocks total / lent / free, the borrower count, the row floor, and the lanes registered on it.
+
+    For a failure report. `pool_holders` says whether a supply is resident and why; this says whether it can fund a row, which is the question a wedge with nothing resident and
+    `page_rows_available == 0` needs answered -- the pool cannot name its borrowers, so the caller attributes `lent` to the holders it knows (arenas, cached prefill states) and reports the rest.
+    """
+    with _POOLS_LOCK:
+        pools = dict(_POOLS)
+        lanes = dict(_LANES)
+    return {
+        key: {
+            "device": key[0],
+            "lanes": sorted(lane for (_device, lane), lane_key in lanes.items() if lane_key == key),
+            "storage_bytes": pool.storage_bytes,
+            "total_blocks": pool.total_blocks,
+            "lent_blocks": pool.lent_blocks,
+            "free_blocks": pool.free_blocks,
+            "borrowers": pool.borrowers,
+            "row_floor_blocks": pool.row_floor_blocks,
+        }
+        for key, pool in pools.items()
+    }
+
+
 def reset_pools() -> None:
     """Drop every declared supply. Tests, and process teardown."""
     with _POOLS_LOCK:

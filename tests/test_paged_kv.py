@@ -357,6 +357,32 @@ def test_a_declared_pool_supplies_arenas_and_takes_them_back() -> None:
         reset_pools()
 
 
+def test_pool_supplies_reports_the_supply_in_blocks_with_its_lanes() -> None:
+    """The failure report's view of a page supply: 64 declared, one page lent, so 63 free, one borrower, and the lane that declared it -- every number is the declaration's, not the pool's."""
+    from muscriptor.modules.attention_backends import TorchDenseBackend
+    from muscriptor.modules.paged_kv import pool_supplies
+    from muscriptor.modules.streaming import release_state_blocks
+
+    reset_pools()
+    try:
+        pool = declare_pool(num_blocks=64, num_heads=HEADS, head_dim=HEAD_DIM, device="cpu", dtype=torch.float32, lane="small", row_floor=3)
+        state = TorchDenseBackend().init_state(batch_size=1, sequence_length=3 * BLOCK_TOKENS, num_heads=HEADS, head_dim=HEAD_DIM, device=torch.device("cpu"), dtype=torch.float32)
+        SharedBlockTables((state["kv"],)).ensure((0,), (BLOCK_TOKENS,))
+
+        (supply,) = pool_supplies().values()
+
+        assert supply["lanes"] == ["small"]
+        assert supply["total_blocks"] == 64
+        assert supply["lent_blocks"] == 1
+        assert supply["free_blocks"] == 63
+        assert supply["borrowers"] == 1
+        assert supply["row_floor_blocks"] == 3
+        assert supply["storage_bytes"] == pool.storage_bytes
+        release_state_blocks({"layer": state})
+    finally:
+        reset_pools()
+
+
 def test_a_row_that_outgrows_the_supply_is_refused_while_running() -> None:
     """What replaced the open-time refusal, and where it moved to.
 
