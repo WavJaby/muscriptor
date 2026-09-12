@@ -357,6 +357,28 @@ def test_a_declared_pool_supplies_arenas_and_takes_them_back() -> None:
         reset_pools()
 
 
+def test_a_lane_s_opening_is_on_record_for_every_other_lane_s_division() -> None:
+    """Two numbers per lane: the row (a divisor) and the opening (what a division holds back). The opening is never below the row, and a lane that states none opens at its row."""
+    from muscriptor.modules.paged_kv import (
+        lane_row_bytes,
+        register_lane_floor,
+        registered_lane_openings,
+    )
+
+    reset_pools()
+    try:
+        register_lane_floor("cpu", "small", floor_bytes=100, opening_bytes=260)
+        register_lane_floor("cpu", "medium", floor_bytes=400)
+        register_lane_floor("cpu", "odd", floor_bytes=50, opening_bytes=10)
+
+        assert lane_row_bytes("cpu", "small") == 100
+        assert registered_lane_openings("cpu") == {"small": 260, "medium": 400, "odd": 50}
+        reset_pools()
+        assert registered_lane_openings("cpu") == {}
+    finally:
+        reset_pools()
+
+
 def test_pool_supplies_reports_the_supply_in_blocks_with_its_lanes() -> None:
     """The failure report's view of a page supply: 64 declared, one page lent, so 63 free, one borrower, and the lane that declared it -- every number is the declaration's, not the pool's."""
     from muscriptor.modules.attention_backends import TorchDenseBackend

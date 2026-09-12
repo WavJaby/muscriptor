@@ -1721,9 +1721,12 @@ def reset_pools() -> None:
         _POOLS.clear()
         _LANES.clear()
     _SHORTFALLS.clear()
+    _LANE_FLOORS.clear()
+    _LANE_OPENINGS.clear()
 
 
 _LANE_FLOORS: dict[tuple[str, str], int] = {}
+_LANE_OPENINGS: dict[tuple[str, str], int] = {}
 
 
 def register_lane_floor(
@@ -1731,6 +1734,7 @@ def register_lane_floor(
     lane: str,
     *,
     floor_bytes: int,
+    opening_bytes: int | None = None,
 ) -> None:
     """Record what a lane will need before it has a supply. Allocates nothing.
 
@@ -1739,8 +1743,21 @@ def register_lane_floor(
     `resize` is legal only while nothing is lent -- so the first small session
     pinned the supply at one row and the primary lane never opened. Three songs
     came out `[1, 2]` against `[1, 2, 20]`.
+
+    Two numbers, two questions. `floor_bytes` is one row across every layer: the divisor for "how many rows could this device fund". `opening_bytes` is the least supply on which
+    the lane can admit at all -- a row, its prefill, and the one spare row a preemption needs to make progress -- and it is what a division of the device must guarantee each lane before
+    any share is taken, because a share that lands between the two is a lane that funds one row on paper and refuses every admission (six runs, 2026-09-12). Defaults to the floor for
+    a lane that never states an opening.
     """
-    _LANE_FLOORS[(canonical_device(device), lane)] = max(0, int(floor_bytes))
+    key = (canonical_device(device), lane)
+    _LANE_FLOORS[key] = max(0, int(floor_bytes))
+    _LANE_OPENINGS[key] = max(_LANE_FLOORS[key], int(floor_bytes if opening_bytes is None else opening_bytes))
+
+
+def registered_lane_openings(device: torch.device | str) -> dict[str, int]:
+    """Every lane's opening bytes on this device, by lane -- what a division has to hold back for each before it splits the rest."""
+    wanted = canonical_device(device)
+    return {lane: opening for (floor_device, lane), opening in _LANE_OPENINGS.items() if floor_device == wanted}
 
 
 def declared_lane_count(device: torch.device | str) -> int:
